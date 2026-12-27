@@ -1,0 +1,1331 @@
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from .config import Settings
+from .didi_service import DidiService, DidiServiceError
+from .llm import LLMClient, LLMError
+from .location import Located, resolve_location
+from .mcp_client import MCPError
+from .models import Action, Estimate, Intent, OrderResult, Place, ProductOption
+
+_TERMINAL_STATUS = ("已完成", "已取消", "已结束", "行程结束", "订单完成", "已支付", "已到达")
+
+
+class FlowError(RuntimeError):
+    """流程执行错误。"""
+
+
+class UserInputError(FlowError):
+    """用户输入不足或非法。"""
+
+
+@dataclass(frozen=True)
+class Prompt:
+    """流程暂停时交给外部的提问；HTTP 会话下一次请求用用户回复继续。"""
+
+    question: str
+
+
+@dataclass
+class FlowConfig:
+    city: str | None = None
+    origin: str | None = None
+    destination: str | None = None
+    product: str | None = None
+    order_id: str | None = None
+    caller_phone: str | None = None
+    device_location: str | None = None
+    server_location: bool = False
+    yes: bool = False
+    auto: bool = False
+    dry_run: bool = False
+    wait: int = 0
+    poll_interval: int = 10
+    interactive: bool = True
+    push: bool = True
+
+
+@dataclass
+class SessionState:
+    last_order_id: str | None = None
+    last_order_status: str | None = None
+    last_order_raw: str | None = None
+    last_order_message: str | None = None
+
+
+class Engine:
+    """确定性流程编排器：步骤固定，自然语言理解全部交给 LLM。"""
+
+    def __init__(
+        self,
+        service: DidiService,
+        settings: Settings,
+        llm: LLMClient,
+        *,
+        emit: Callable[[str], None] = print,
+        prompt: Callable[[str], str] = input,
+        locator: Callable[..., Located] = resolve_location,
+        state: SessionState | None = None,
+    ) -> None:
+        self.service = service
+        self.settings = settings
+        self.llm = llm
+        self._emit_callback = emit
+        self.prompt = prompt
+        self.locator = locator
+        self.state = state or SessionState()
+        self._transcript: list[dict[str, str]] = []
+        self._transcript_lock = threading.Lock()
+        self.emit = self._emit_and_remember
+        self._monitor: threading.Thread | None = None
+        self._monitor_stop: threading.Event | None = None
+        self._monitor_order_id: str | None = None
+
+    # ------------------------------------------------------------------ 会话
+    def intent_context(self) -> dict:
+        """把当前订单和本次会话记录交给 LLM，避免失忆或误判成重新叫车。"""
+
+        context: dict = {"conversation": self.conversation()}
+        if self.state.last_order_id:
+            order: dict = {"order_id": self.state.last_order_id}
+            if self.state.last_order_status:
+                order["status"] = self.state.last_order_status
+            if self.state.last_order_raw:
+                order["last_result"] = self.state.last_order_raw[:1000]
+            context["active_order"] = order
+        return context
+
+    def conversation(self) -> list[dict[str, str]]:
+        with self._transcript_lock:
+            return list(self._transcript)
+
+    def remember_user(self, text: str) -> None:
+        self._remember("user", text)
+
+    def remember_assistant(self, text: str) -> None:
+        self._remember("assistant", text)
+
+    def _remember(self, role: str, content: str) -> None:
+        text = (content or "").strip()
+        if not text:
+            return
+        with self._transcript_lock:
+            self._transcript.append({"role": role, "content": text[:600]})
+            if len(self._transcript) > 50:
+                del self._transcript[:-50]
+
+    def _emit_and_remember(self, message: str, speak: bool = True) -> None:
+        """输出一句话。
+
+        speak=False 表示只给命令行看（例如服务端原始返回），
+        不进会话记录——语音链路只播 conversation.messages 里的内容。
+        """
+        if speak:
+            self._remember("assistant", message)
+        try:
+            self._emit_callback(message, speak)
+        except TypeError:
+            # 终端/测试里的回调只接受一个参数
+            self._emit_callback(message)
+
+    def shutdown(self) -> None:
+        self._stop_monitor()
+
+    # ------------------------------------------------------------------ 入口
+    def execute(self, intent: Intent, cfg: FlowConfig) -> dict:
+        """同步执行：CLI 和测试使用，遇到提问时直接读输入。"""
+
+        return self._drive(self.begin_flow(intent, cfg))
+
+    def begin_flow(self, intent: Intent, cfg: FlowConfig):
+        """返回可暂停的流程生成器；HTTP 会话用它实现多轮对话。"""
+
+        return self._flow(intent, cfg)
+
+    def _flow(self, intent: Intent, cfg: FlowConfig):
+        if intent.action in (Action.RIDE, Action.ESTIMATE):
+            return (yield from self._ride(intent, cfg))
+        if intent.action == Action.QUERY:
+            return self._query(intent, cfg)
+        if intent.action == Action.CANCEL:
+            return (yield from self._cancel(intent, cfg))
+        raise UserInputError(
+            "未能识别操作意图。可以说：帮我从西二旗打车到中关村 / 取消订单 / 查询订单。"
+        )
+
+    def _drive(self, flow) -> dict:
+        try:
+            event = next(flow)
+            while True:
+                if not isinstance(event, Prompt):
+                    event = next(flow)
+                    continue
+                try:
+                    answer = self.prompt(event.question)
+                except EOFError as exc:
+                    raise UserInputError(
+                        "当前环境无法读取输入。非交互模式请加 --yes，"
+                        "或显式指定 --origin / --product。"
+                    ) from exc
+                event = flow.send(answer)
+        except StopIteration as stop:
+            return stop.value
+
+    @staticmethod
+    def advance(flow, answer: str | None = None):
+        """HTTP 会话推进一步：返回 (Prompt, None) 或 (None, 最终结果)。"""
+
+        try:
+            event = flow.send(answer) if answer is not None else next(flow)
+        except StopIteration as stop:
+            return None, stop.value
+        return event, None
+
+    # ------------------------------------------------------------------ 打车
+    def _ride(self, intent: Intent, cfg: FlowConfig):
+        total = 3 if intent.action == Action.ESTIMATE else 7
+        result: dict = {
+            "action": intent.action.value,
+            "intent_source": intent.source,
+            "dry_run": cfg.dry_run,
+        }
+
+        city = _normalize_city(cfg.city or intent.city or self.settings.city)
+
+        # 目的地：缺失时由 LLM 解析用户的补充回复（交互模式），也允许随时终止叫车。
+        destination_text = cfg.destination or intent.destination
+        if not destination_text and cfg.interactive:
+            destination_text = yield from self._ask_destination(intent.clarification)
+            if destination_text is None:
+                self.emit("已终止叫车流程。")
+                result["status"] = "aborted"
+                return result
+        if not destination_text:
+            raise UserInputError("缺少目的地。请补充「去 XX」，或使用 --destination 指定。")
+
+        # 1. 起点
+        origin_text = cfg.origin or intent.origin
+        if not origin_text and not (cfg.device_location or cfg.server_location):
+            if not cfg.interactive:
+                raise UserInputError(
+                    "未收到出发位置。终端设备应在请求中携带 device_location=经度,纬度，"
+                    "或让用户提供出发地名称，也可使用 --origin 指定。"
+                )
+            origin_text = yield from self._ask_origin(intent.clarification)
+            if origin_text is None:
+                self.emit("已终止叫车流程。")
+                result["status"] = "aborted"
+                return result
+
+        if origin_text:
+            origin, city = yield from self._search_place(
+                origin_text, city, None, "起点", cfg
+            )
+            if origin is None:
+                if city is None:
+                    self.emit("已终止叫车流程。")
+                    result["status"] = "aborted"
+                    return result
+                raise FlowError(f"找不到起点「{origin_text}」，请换个更具体的名称。")
+            self._step(1, total, f"起点：{origin.name}（{origin.lng},{origin.lat}）", speak=False)
+        else:
+            located = self._locate(cfg)
+            city = city or _normalize_city(located.city)
+            label = self.service.reverse_geocode(_fmt(located.lng), _fmt(located.lat))
+            origin = Place(
+                name=label or "我的位置",
+                address=f"{_fmt(located.lng)},{_fmt(located.lat)}",
+                lng=_fmt(located.lng),
+                lat=_fmt(located.lat),
+                city=located.city,
+            )
+            # 系统定位不带城市时，用 LLM 从地址中提取，避免后续搜索用“全国”报错。
+            if not city and label:
+                city = _normalize_city(
+                    self.llm.interpret_city_reply(label, self.conversation()).get("city")
+                )
+            self._step(
+                1,
+                total,
+                f"定位成功：{origin.name}（{origin.lng},{origin.lat}，{located.source}）",
+                speak=False,
+            )
+            if "IP" in located.source:
+                self.emit("警告：当前为 IP 定位，位置可能不准确，请确认或输入新的起点。")
+            origin, city = yield from self._confirm_origin(origin, cfg, city)
+            if origin is None:
+                self.emit("已终止叫车流程。")
+                result["status"] = "aborted"
+                return result
+        result["origin"] = origin.to_dict()
+
+        # 2. 终点
+        destination, city = yield from self._search_place(
+            destination_text,
+            city,
+            f"{origin.lng},{origin.lat}",
+            "目的地",
+            cfg,
+        )
+        if destination is None:
+            if city is None:
+                self.emit("已终止叫车流程。")
+                result["status"] = "aborted"
+                return result
+            raise FlowError(f"找不到目的地「{destination_text}」，请换个更具体的名称。")
+        self._step(
+            2,
+            total,
+            f"终点：{destination.name}（{destination.lng},{destination.lat}）",
+            speak=False,
+        )
+        result["destination"] = destination.to_dict()
+
+        # 3. 预估：先报一遍起点终点，避免用户以为没听清而重复说地址
+        self.emit(f"起点{origin.name}，终点{destination.name}，正在查询价格")
+        estimate = self.service.estimate(origin, destination)
+        self._step(3, total, "车型与预估价：")
+        self._print_estimate(estimate)
+        result["estimate"] = {
+            "trace_id": estimate.trace_id,
+            "products": [product.to_dict() for product in estimate.products],
+        }
+
+        if intent.action == Action.ESTIMATE:
+            self.emit("仅执行预估，未发单。")
+            result["status"] = "estimated"
+            return result
+
+        # 4. 选车型：偏好由 LLM 理解；--auto 让 LLM 直接决定，否则交互追问。
+        preference = (
+            cfg.product or intent.product_preference or self.settings.default_product
+        )
+        option = yield from self._select_product(estimate.products, preference, cfg)
+        if option is None:
+            self.emit("已终止叫车流程。")
+            result["status"] = "aborted"
+            return result
+
+        self._step(
+            4,
+            total,
+            f"已选择：{option.name}（品类代码 {option.category}，约 {_price(option)}）",
+        )
+        result["selected"] = option.to_dict()
+
+        if cfg.dry_run:
+            self._step(5, total, "dry-run：校验通过，已跳过发单。")
+            result["status"] = "dry_run"
+            return result
+
+        if not estimate.trace_id:
+            raise FlowError("预估结果缺少「预估流程ID」，无法发单，请重新执行。")
+
+        # 5. 确认
+        self._step(5, total, "订单确认：")
+        self.emit(f"  起点：{origin.name}")
+        self.emit(f"  终点：{destination.name}")
+        self.emit(f"  车型：{option.name}（品类代码 {option.category}，约 {_price(option)}）")
+        self.emit(f"  预估流程ID：{estimate.trace_id}")
+        if not cfg.yes:
+            if not cfg.interactive:
+                raise UserInputError("非交互模式发单必须显式加 --yes。")
+            summary = {
+                "origin": origin.name,
+                "destination": destination.name,
+                "product": option.name,
+                "category": option.category,
+                "price": _price(option),
+                "trace_id": estimate.trace_id,
+            }
+            if not (yield from self._confirm("create_order", summary)):
+                self.emit("已终止叫车流程。")
+                result["status"] = "aborted"
+                return result
+
+        # 6. 下单
+        # 这一步不进会话记录：语音回复只要一句"已下单"，不要"正在创建订单"这类过程话
+        self._step(6, total, "正在创建订单...", speak=False)
+        order = self.service.create_order(
+            option.category,
+            estimate.trace_id,
+            cfg.caller_phone or self.settings.caller_phone,
+        )
+        self._remember_order(order)
+        result.update(
+            order_id=order.order_id,
+            status=order.status or ("created" if order.order_id else "unknown"),
+            raw=order.raw,
+        )
+        if order.order_id:
+            # 语音场景不报订单号：用户听一遍记不住，需要时再查询
+            self.emit("已下单，等司机来了通知您。")
+        self.emit(f"服务端返回：{order.raw}", speak=False)
+        if not order.order_id:
+            self.emit("警告：未能从返回中解析订单号，请用「查询订单」确认订单状态。")
+
+        # 7. 追踪
+        if cfg.wait > 0 and order.order_id:
+            self._step(7, total, f"开始追踪订单（最长 {cfg.wait} 秒）：")
+            self._track(order.order_id, cfg, result)
+        elif order.order_id and cfg.interactive and cfg.push:
+            self._start_monitor(order.order_id, cfg)
+            self.emit(
+                "已开启订单状态推送：司机接单、车牌号和预计到达时间会自动提示。"
+                "输入「查询订单」可随时查看，输入 exit 退出。",
+                speak=False,
+            )
+        elif order.order_id:
+            # 这条是给命令行看的用法提示，语音里念出来只有"python -m …"的噪音
+            self.emit(
+                f"提示：可用「python -m didi_taxi 查询订单 --order-id {order.order_id}」查看状态。",
+                speak=False,
+            )
+        return result
+
+    # ------------------------------------------------------------------ 查询
+    def _query(self, intent: Intent, cfg: FlowConfig) -> dict:
+        order_id = cfg.order_id or intent.order_id or self.state.last_order_id
+        self.emit(f"查询订单：{order_id or '当前未完成订单'}")
+        order = self.service.query_order(order_id)
+        self._remember_order(order)
+        self._emit_order_update(order)
+        return {
+            "action": Action.QUERY.value,
+            "order_id": order.order_id,
+            "status": order.status,
+            "raw": order.raw,
+        }
+
+    # ------------------------------------------------------------------ 取消
+    def _cancel(self, intent: Intent, cfg: FlowConfig) -> dict:
+        order_id = cfg.order_id or intent.order_id or self.state.last_order_id
+        if not order_id:
+            self.emit("未指定订单号，尝试查询当前未完成订单...")
+            current = self.service.query_order(None)
+            order_id = current.order_id
+        if not order_id:
+            raise UserInputError("请提供订单号：--order-id <订单ID>")
+
+        # 语音场景下“取消”往往要立刻生效：DIDI_SKIP_CANCEL_CONFIRM=1 时跳过二次确认。
+        # 发单确认不受影响，仍然是 --yes / AGENT_YES 控制。
+        if not cfg.yes and not self.settings.skip_cancel_confirm:
+            if not cfg.interactive:
+                raise UserInputError("非交互模式取消订单必须显式加 --yes。")
+            if not (yield from self._confirm("cancel_order", {"order_id": order_id})):
+                self.emit("已放弃取消。")
+                return {
+                    "action": Action.CANCEL.value,
+                    "order_id": order_id,
+                    "status": "aborted",
+                }
+
+        order = self.cancel_order(order_id)
+        return {
+            "action": Action.CANCEL.value,
+            "order_id": order_id,
+            "status": order.status or "cancelled",
+            "raw": order.raw,
+        }
+
+    def cancel_order(self, order_id: str, reason: str = "用户主动取消") -> OrderResult:
+        """取消订单，同时停止该订单的后台推送并清理会话状态。"""
+
+        order = self.service.cancel_order(order_id, reason=reason)
+        self.emit(f"订单 {order_id} 已取消。")
+        self.emit(order.raw, speak=False)
+        if self._monitor_order_id == order_id:
+            self._stop_monitor()
+        if self.state.last_order_id == order_id:
+            self.state.last_order_id = None
+        self.state.last_order_message = None
+        if order.status:
+            self.state.last_order_status = order.status
+        return order
+
+    # ------------------------------------------------------------------ 内部
+    def _locate(self, cfg: FlowConfig) -> Located:
+        self.emit("未指定起点，正在读取定位...")
+        return self.locator(
+            explicit=cfg.device_location,
+            fixed=self.settings.fixed_location if cfg.server_location else None,
+            allow_server=cfg.server_location,
+        )
+
+    def _ask_destination(self, clarification: str | None) -> str | None:
+        """目的地缺失时，让 LLM 从用户的每一句补充里提取目的地。"""
+
+        question = clarification or "请告诉我你要去哪里："
+        while True:
+            answer = yield from self._ask(question)
+            data = self.llm.interpret_destination_reply(answer, self.conversation())
+            if data.get("cancelled"):
+                return None
+            destination = (data.get("destination") or "").strip()
+            if destination:
+                return destination
+            self.emit(data.get("message") or "请告诉我具体的目的地。")
+            question = "请告诉我具体的目的地："
+
+    def _ask_origin(self, clarification: str | None) -> str | None:
+        """没有终端定位坐标时，让 LLM 从用户回复中提取出发地。"""
+
+        question = clarification or "请告诉我你的出发位置："
+        while True:
+            answer = yield from self._ask(question)
+            data = self.llm.interpret_origin_text(answer, self.conversation())
+            if data.get("cancelled"):
+                return None
+            origin = (data.get("origin") or "").strip()
+            if origin:
+                return origin
+            self.emit(data.get("message") or "请告诉我具体的出发位置。")
+            question = "请告诉我具体的出发位置："
+
+    def _ask_city(self, question: str) -> str | None:
+        """城市缺失或城市无效时，用 LLM 从用户回复中提取城市。"""
+
+        while True:
+            answer = yield from self._ask(question)
+            data = self.llm.interpret_city_reply(answer, self.conversation())
+            if data.get("cancelled"):
+                return None
+            city = _normalize_city(data.get("city"))
+            if city:
+                self.emit(f"已使用城市：{city}")
+                return city
+            self.emit(data.get("message") or "请告诉我城市名称，例如：苏州。")
+            question = "请告诉我城市名称："
+
+    def _search_place(
+        self,
+        keywords: str,
+        city: str | None,
+        near: str | None,
+        label: str,
+        cfg: FlowConfig,
+    ) -> tuple[Place | None, str | None]:
+        """搜索地点；城市缺失或服务端报 CITY_NOT_FOUND 时，让 LLM 引导用户补充城市。"""
+
+        search_city = _normalize_city(city)
+        guard_rounds = 0
+        detail_rounds = 0
+        while True:
+            request_city = search_city or "全国"
+            try:
+                places = self.service.search_place(keywords, request_city, near)
+            except (MCPError, DidiServiceError) as exc:
+                if not _is_city_error(exc):
+                    raise FlowError(f"搜索{label}「{keywords}」失败：{exc}") from exc
+                if not cfg.interactive:
+                    raise FlowError(
+                        f"缺少可用的城市信息，无法搜索{label}「{keywords}」。请用 --city 指定城市。"
+                    ) from exc
+                search_city = yield from self._ask_city(
+                    f"搜索{label}时没有找到城市，请告诉我你在哪个城市："
+                )
+                if search_city is None:
+                    return None, None
+                continue
+
+            if not places and search_city:
+                # 用户说的地点可能就在别的城市（定位在深圳、目的地是苏州火车站），
+                # 限定城市必然搜不到。先不限城市再搜一次，命中外地后走下面的跨城确认，
+                # 而不是直接回“深圳没有苏州火车站”。
+                try:
+                    fallback = self.service.search_place(keywords, "全国", near)
+                except (MCPError, DidiServiceError):
+                    fallback = []
+                # 名字对不上就不要（否则会出现"苏州叫车、订单落在北京"）
+                places = [p for p in fallback if _name_matches(keywords, p.name)]
+
+            if places:
+                candidates = _dedupe_places(places)[:5]
+                decision = _needs_place_choice(keywords, candidates, label)
+                if decision == "choose":
+                    place = yield from self._choose_place(
+                        keywords, label, _order_candidates(keywords, candidates), cfg
+                    )
+                    if place is None:
+                        return None, None
+                elif decision == "more":
+                    # 命中一片地方或一栋楼：不允许程序挑一个点顶上，
+                    # 否则播报的地名和实际上下车点会完全不是一回事
+                    # （实测“苏州工业园区”的坐标落在现代大厦）。
+                    detail_rounds += 1
+                    if detail_rounds > 2:
+                        self.emit("位置还是不够具体，先不叫车了，想好了再叫我。")
+                        return None, None
+                    if not cfg.interactive:
+                        raise FlowError(
+                            f"{label}「{keywords}」不够具体，无法确定具体点位，"
+                            "请改用带门牌或出入口的名称。"
+                        )
+                    self.emit(
+                        f"「{keywords}」范围太大，地图会随便挑一个点当"
+                        f"{'上车点' if label == '起点' else '目的地'}。"
+                        "请说一个具体的地方，比如哪个门、哪个出入口或哪栋楼。"
+                    )
+                    answer = yield from self._ask(f"请说一个具体的{label}：")
+                    if answer is None:
+                        return None, None
+                    keywords = _clean_place_reply(answer) or keywords
+                    continue
+                else:
+                    place = candidates[0]
+                place_city = _normalize_city(place.city)
+                # 语音识别常把地名听成同音异地（福田→莆田），一旦解析出的地点
+                # 不在既定城市，先反问确认，避免按跨城路线估价。
+                if search_city and place_city and place_city != search_city:
+                    if _mentions_city(keywords, place_city):
+                        # 用户自己说了外地城市名（"到苏州火车站"），这不是同音听错。
+                        # 再念一遍"深圳没有找到…"只会让人困惑，直接把城市跟过去。
+                        self.emit(f"已按{place_city}的{place.name}继续。")
+                        return place, place_city
+                    if guard_rounds >= 1:
+                        # 已经反问过一次，用户仍指向这里，就按他的意思继续
+                        self.emit(f"已按{place_city}的{place.name}继续。")
+                        return place, _normalize_city(search_city)
+                    guard_rounds = 1
+                    message = (
+                        f"{search_city}没有找到{label}「{keywords}」，"
+                        f"最接近的是{place_city}的{place.name}。"
+                    )
+                    if not cfg.interactive:
+                        raise FlowError(
+                            f"{message}如果确实要去{place_city}，请用 --city 指定城市。"
+                        )
+                    self.emit(message)
+                    answer = yield from self._ask(
+                        f"你要去的是{place_city}的{place.name}吗？"
+                        f"如果是，直接说是；如果不是，请重新说一下{label}："
+                    )
+                    if answer is None:
+                        return None, None
+                    keywords = _clean_place_reply(answer) or keywords
+                    continue
+                return place, _normalize_city(search_city or place_city)
+
+            if cfg.interactive and search_city is None:
+                search_city = yield from self._ask_city(
+                    f"没有找到{label}「{keywords}」，请告诉我城市名称："
+                )
+                if search_city is None:
+                    return None, None
+                continue
+            return None, search_city
+
+    def _choose_place(
+        self,
+        keywords: str,
+        label: str,
+        candidates: list[Place],
+        cfg: FlowConfig,
+    ):
+        """多个候选并存时必须让用户自己选，绝不默认取第一条。"""
+
+        names = "、".join(place.name for place in candidates[:3])
+        if not cfg.interactive:
+            raise FlowError(
+                f"{label}「{keywords}」匹配到多个位置（{names}），"
+                "无法自动选择具体点位，请用更完整的名称指定。"
+            )
+        for attempt in range(2):
+            self.emit(f"{keywords}附近有多个位置：{names}。")
+            answer = yield from self._ask("你要选哪个位置？请说名称或序号：")
+            if answer is None:
+                return None
+            if _is_noncommittal(answer):
+                suggestion = candidates[0]
+                self.emit(f"那我建议{suggestion.name}，可以吗？")
+                reply = yield from self._ask("可以就说可以，也可以直接说别的名字：")
+                if reply is None:
+                    return None
+                if _is_affirmative(reply):
+                    return suggestion
+                answer = reply
+            chosen = _pick_candidate_by_rules(answer, candidates)
+            if chosen is None:
+                chosen = self._pick_candidate_by_llm(answer, candidates)
+            if chosen is not None:
+                return chosen
+            if attempt == 0:
+                self.emit("没听清说的是哪一个，请从刚才那几个名字里选一个。")
+        self.emit("具体位置还是没确定，先不叫车了，想好了再说一次。")
+        return None
+
+    def _pick_candidate_by_llm(self, answer: str, candidates: list[Place]) -> Place | None:
+        """模型只能在候选里选；越界或解析失败一律当没听懂。"""
+
+        if self.llm is None or not getattr(self.llm, "available", False):
+            return None
+        try:
+            index = self.llm.pick_place(answer, candidates)
+        except LLMError:
+            return None
+        if index is None or index < 1 or index > len(candidates):
+            return None
+        return candidates[index - 1]
+
+    def _confirm_origin(
+        self, origin: Place, cfg: FlowConfig, city: str | None
+    ) -> tuple[Place | None, str | None]:
+        """自动定位的起点必须经过确认，才能继续估价；确认语义由 LLM 判断。"""
+
+        if cfg.yes:
+            return origin, city
+        if not cfg.interactive:
+            raise UserInputError(
+                f"已自动定位起点「{origin.name}」（{origin.lng},{origin.lat}），"
+                "请确认后重试：交互模式可直接确认，非交互模式请加 --yes 或显式指定 --origin。"
+            )
+
+        self.emit("请确认出发位置：")
+        self.emit(f"  {origin.name}（{origin.lng},{origin.lat}）")
+        question = "直接回车使用该位置，或说出新的起点名称："
+        while True:
+            answer = yield from self._ask(question)
+            data = self.llm.interpret_origin_reply(answer, origin, self.conversation())
+            decision = data.get("decision")
+            if decision == "accept":
+                return origin, city
+            if decision == "cancel":
+                return None, city
+            if decision == "replace":
+                replacement = (data.get("origin") or "").strip()
+                if not replacement:
+                    self.emit(data.get("message") or "请告诉我新的起点名称。")
+                    question = "请告诉我新的起点名称："
+                    continue
+                chosen, city = yield from self._search_place(
+                    replacement, city, None, "起点", cfg
+                )
+                if chosen is None:
+                    if city is None:
+                        return None, None
+                    self.emit(f"找不到起点「{replacement}」，请换个更具体的名称。")
+                    question = "请再告诉我一个新的起点名称："
+                    continue
+                self.emit(f"已使用新起点：{chosen.name}（{chosen.lng},{chosen.lat}）")
+                return chosen, city
+            self.emit(data.get("message") or "请确认是否使用该出发位置。")
+            question = "请确认是否使用该出发位置，或输入新的起点名称："
+
+    def _select_product(
+        self,
+        products: list[ProductOption],
+        preference: str | None,
+        cfg: FlowConfig,
+    ) -> ProductOption | None:
+        """偏好、--auto 或交互回复都交给 LLM 映射到真实车型列表。"""
+
+        if cfg.auto or preference:
+            data = self.llm.choose_product(
+                "", products, preference, self.conversation(), auto=True
+            )
+            if data.get("cancelled"):
+                return None
+            option = _pick_category(data.get("category"), products)
+            if option is None:
+                raise FlowError(data.get("message") or "无法从可用车型中确定选择。")
+            return option
+
+        if not cfg.interactive:
+            raise UserInputError(
+                "未指定车型。非交互模式请用 --product 描述偏好，或加 --auto。"
+            )
+        return (yield from self._choose_product_interactive(products, preference))
+
+    def _choose_product_interactive(
+        self, products: list[ProductOption], preference: str | None
+    ) -> ProductOption | None:
+        self.emit("请选择车型（可输入序号、车型名称，或用任何说法描述你的偏好）：")
+        for index, product in enumerate(products, start=1):
+            self.emit(
+                f"  {index}. {product.name} 约 {_price(product)}（品类代码 {product.category}）"
+            )
+        question = "请输入你的选择："
+        while True:
+            raw = yield from self._ask(question)
+            if not raw.strip():
+                question = "请明确选择一种车型（序号、名称或偏好都可以）："
+                continue
+            quick = _quick_pick(raw, products)
+            if quick is not None:
+                return quick
+            data = self.llm.choose_product(
+                raw, products, preference, self.conversation()
+            )
+            if data.get("cancelled"):
+                return None
+            option = _pick_category(data.get("category"), products)
+            if option is not None:
+                return option
+            self.emit(data.get("message") or "没太理解你的选择，请换种说法。")
+            question = "请输入你的选择："
+
+    def _confirm(self, action: str, summary: dict) -> bool:
+        """发单/取消确认：由 LLM 判断用户回复是同意、拒绝还是需要追问。"""
+
+        if action == "create_order":
+            question = "确认发单？请直接说明你的决定："
+        else:
+            question = "确认取消订单？请直接说明你的决定："
+        while True:
+            answer = yield from self._ask(question)
+            data = self.llm.interpret_confirmation(
+                answer, action, summary, self.conversation()
+            )
+            confirmed = data.get("confirmed")
+            if confirmed is True:
+                return True
+            if confirmed is False:
+                return False
+            self.emit(data.get("message") or "请明确回复是否确认。")
+
+    def _print_estimate(self, estimate: Estimate) -> None:
+        for product in estimate.products:
+            line = f"  - {product.name}：约 {_price(product)}（品类代码 {product.category}）"
+            self.emit(line)
+        self.emit(f"  预估流程ID：{estimate.trace_id or '未返回'}")
+
+    def _track(self, order_id: str, cfg: FlowConfig, result: dict) -> None:
+        interval = max(3, cfg.poll_interval)
+        deadline = time.monotonic() + cfg.wait
+        last_status: str | None = None
+        while True:
+            try:
+                current = self.service.query_order(order_id)
+            except (MCPError, DidiServiceError) as exc:
+                self.emit(f"查询失败，停止追踪：{exc}")
+                result["track_error"] = str(exc)
+                return
+            self._remember_order(current)
+            status = current.status or current.raw.strip()[:120]
+            if status == last_status:
+                self.emit(f"  状态未变化：{status}")
+            else:
+                self.emit(f"  订单状态：{status}")
+                last_status = status
+            result["last_status"] = current.status or last_status
+            if _is_terminal(current.status or current.raw):
+                self.emit("订单已结束，停止追踪。")
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.emit("已达追踪时限，停止追踪。")
+                return
+            time.sleep(min(interval, remaining))
+
+    # ------------------------------------------------------------------ 主动推送
+    def _remember_order(self, order: OrderResult) -> None:
+        if order.order_id:
+            self.state.last_order_id = order.order_id
+        if order.status:
+            self.state.last_order_status = order.status
+        if order.raw:
+            self.state.last_order_raw = order.raw
+
+    def _emit_order_update(self, order: OrderResult) -> None:
+        """查询订单时，把服务端原文交给 LLM 解读成用户能看懂的一句话。"""
+
+        try:
+            info = self.llm.interpret_order_update(
+                order.order_id or "",
+                order.raw or "",
+                {"status": self.state.last_order_status},
+            )
+        except LLMError:
+            info = {}
+        message = (info.get("message") or "").strip()
+        if message:
+            self.state.last_order_message = message
+            self.emit(message)
+        elif order.status:
+            self.emit(f"当前状态：{order.status}")
+        self.emit(f"原始返回：{order.raw}", speak=False)
+
+    def _start_monitor(self, order_id: str, cfg: FlowConfig) -> None:
+        self._stop_monitor()
+        stop = threading.Event()
+        seen = {
+            "raw": self.state.last_order_raw or "",
+            "status": self.state.last_order_status,
+            "pushed_status": self.state.last_order_status,
+            "failures": 0,
+            # 下单后的第一次轮询只同步状态、不推送：紧跟"已下单"再念一句
+            # "订单状态更新：等待应答"是噪音，真正的变化从第二次轮询开始推
+            "first": True,
+        }
+        thread = threading.Thread(
+            target=self._monitor_loop,
+            args=(order_id, cfg, stop, seen),
+            name="didi-order-monitor",
+            daemon=True,
+        )
+        self._monitor_stop = stop
+        self._monitor_order_id = order_id
+        self._monitor = thread
+        thread.start()
+
+    def _stop_monitor(self) -> None:
+        stop = self._monitor_stop
+        if stop is not None:
+            stop.set()
+        thread = self._monitor
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        self._monitor = None
+        self._monitor_stop = None
+        self._monitor_order_id = None
+
+    def _monitor_loop(
+        self,
+        order_id: str,
+        cfg: FlowConfig,
+        stop: threading.Event,
+        seen: dict,
+    ) -> None:
+        interval = max(3, cfg.poll_interval)
+        limit = cfg.wait if cfg.wait > 0 else 1800
+        deadline = time.monotonic() + limit
+        while not stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.emit(f"订单 {order_id} 的实时推送已结束，可输入「查询订单」继续查看。")
+                return
+            try:
+                keep = self._monitor_tick(order_id, seen)
+            except Exception as exc:  # 后台线程不能把异常抛到主流程
+                self.emit(f"订单状态推送已停止：{exc}")
+                return
+            if not keep:
+                return
+            if stop.wait(min(interval, remaining)):
+                return
+
+    def _monitor_tick(self, order_id: str, seen: dict) -> bool:
+        """轮询一次并推送新信息；返回是否继续轮询。"""
+
+        try:
+            current = self.service.query_order(order_id)
+        except (MCPError, DidiServiceError) as exc:
+            seen["failures"] = int(seen.get("failures") or 0) + 1
+            if seen["failures"] >= 3:
+                self.emit(f"订单状态推送已停止：{exc}")
+                return False
+            return True
+
+        seen["failures"] = 0
+        self._remember_order(current)
+        raw = current.raw or ""
+        if seen.pop("first", False):
+            seen["raw"] = raw
+            initial = (current.status or "").strip()
+            if initial:
+                seen["status"] = initial
+                seen["pushed_status"] = initial
+            return not _is_terminal(current.status or raw)
+        if raw == seen.get("raw"):
+            return not _is_terminal(current.status or raw)
+        seen["raw"] = raw
+
+        try:
+            info = self.llm.interpret_order_update(
+                order_id,
+                raw,
+                {"status": seen.get("status")},
+            )
+        except LLMError:
+            info = {}
+
+        status = (info.get("status") or current.status or "").strip()
+        if status:
+            seen["status"] = status
+        message = (info.get("message") or "").strip()
+        if not message and status and status != seen.get("pushed_status"):
+            message = f"订单状态更新：{status}"
+        if message and message != self.state.last_order_message:
+            self.state.last_order_message = message
+            seen["pushed_status"] = status or seen.get("pushed_status")
+            self.emit(message)
+        return not _is_terminal(status or raw)
+
+    def _step(self, index: int, total: int, message: str, speak: bool = True) -> None:
+        self.emit(f"[{index}/{total}] {message}", speak=speak)
+
+    def _ask(self, message: str):
+        """暂停流程并记录提问；用户回复由 CLI 或 HTTP 会话送回。"""
+
+        self._remember("assistant", message)
+        answer = yield Prompt(message)
+        self._remember("user", answer)
+        return answer
+
+
+def _normalize_city(value: str | None) -> str | None:
+    text = (value or "").strip()
+    if text.endswith("市"):
+        text = text[:-1]
+    return text or None
+
+
+def _mentions_city(text: str, city: str | None) -> bool:
+    """用户话里是否直接点了这个城市的名（"苏州"/"苏州市"）。"""
+
+    if not city:
+        return False
+    return _normalize_city(city) in (text or "")
+
+
+def _is_city_error(exc: Exception) -> bool:
+    text = str(exc).upper()
+    return "CITY_NOT_FOUND" in text or "CITY CENTER NOT FOUND" in text
+
+
+def _is_terminal(text: str | None) -> bool:
+    return any(word in (text or "") for word in _TERMINAL_STATUS)
+
+
+def _pick_category(category: str | None, products: list[ProductOption]) -> ProductOption | None:
+    target = str(category).strip() if category is not None else ""
+    if not target:
+        return None
+    for product in products:
+        if product.category == target:
+            return product
+    # 容错：模型偶尔返回车型名而不是品类代码。
+    for product in products:
+        if product.name == target:
+            return product
+    return None
+
+
+def _fmt(value: float) -> str:
+    return f"{value:.6f}".rstrip("0").rstrip(".")
+
+
+def _price(product: ProductOption) -> str:
+    if product.price is None:
+        return "价格未知"
+    if product.coupon_price is not None and product.coupon_price != product.price:
+        return f"{product.price:g} 元，券后约 {product.coupon_price:g} 元"
+    return f"{product.price:g} 元"
+
+
+_NEGATIVE_HINTS = ("不要", "不用", "不坐", "别", "换一个", "重新", "取消")
+
+_VAGUE_AREA_SUFFIXES = (
+    "园区",
+    "工业园",
+    "开发区",
+    "高新区",
+    "新区",
+    "城区",
+    "区",
+    "县",
+    "镇",
+    "街道",
+)
+
+
+def _is_vague_area(text: str) -> bool:
+    """判断用户说的是不是“区/县/街道”这类没法直接上车的泛地名。"""
+
+    value = (text or "").strip().strip("，,。 ")
+    if not value or len(value) > 12:
+        return False
+    return value.endswith(_VAGUE_AREA_SUFFIXES)
+
+
+# 名称里带这些后缀，说明已经是能上车/下车的具体点位
+_SPECIFIC_PLACE_SUFFIXES = (
+    "出入口",
+    "进站口",
+    "出站口",
+    "上车点",
+    "下车点",
+    "落客区",
+    "落客点",
+    "停车场",
+    "航站楼",
+    "站台",
+    "码头",
+    "门",
+    "口",
+    "号楼",
+    "栋",
+    "座",
+    "层",
+)
+# 交通枢纽：用户说“火车站/机场”多半是要进站，绝不能默认落到“地铁站”
+_HUB_KEYWORDS = ("火车站", "高铁站", "汽车站", "客运站", "机场", "航站楼")
+# 交通枢纽候选的展示顺序：进站/出站 > 落客 > 网约车上车点 > 停车场 > 地铁站。
+# 只决定先念哪个、建议哪个，绝不代替用户选择。
+_HUB_PRIORITY = ("进站口", "出站口", "落客", "上车点", "停车场", "地铁站")
+# 这些后缀说明关键词是一片地方或一栋楼，不是一个具体的上下车点
+_VAGUE_PLACE_SUFFIXES = (
+    "大厦",
+    "中心",
+    "广场",
+    "园区",
+    "工业园",
+    "小区",
+    "花园",
+    "医院",
+    "商场",
+    "学校",
+    "大学",
+    "学院",
+    "厂区",
+    "火车站",
+    "高铁站",
+    "汽车站",
+    "机场",
+    "客运站",
+    "景区",
+)
+
+
+def _place_is_specific(name: str) -> bool:
+    """名称是否已经落到具体点位（某个门、出入口、上车点）。"""
+
+    value = (name or "").strip()
+    if not value or value.endswith("地铁站"):
+        # 地铁站只是“车站点”，用户说火车站时它不是要去的地方
+        return False
+    return value.endswith(_SPECIFIC_PLACE_SUFFIXES)
+
+
+def _is_hub(text: str) -> bool:
+    return any(word in (text or "") for word in _HUB_KEYWORDS)
+
+
+def _is_vague_place(text: str) -> bool:
+    value = (text or "").strip().strip("，,。 ")
+    if not value:
+        return False
+    return value.endswith(_VAGUE_PLACE_SUFFIXES)
+
+
+def _hub_rank(place: Place) -> int:
+    name = place.name or ""
+    for index, word in enumerate(_HUB_PRIORITY):
+        if word in name:
+            return index
+    return len(_HUB_PRIORITY) + 1
+
+
+def _dedupe_places(places: list[Place]) -> list[Place]:
+    seen: set[tuple[str, str, str]] = set()
+    unique: list[Place] = []
+    for place in places:
+        key = ((place.name or "").strip(), str(place.lng), str(place.lat))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(place)
+    return unique
+
+
+def _place_score(keywords: str, place: Place) -> float:
+    """候选和用户说法的贴合度，用来决定追问时先念哪个（不代表自动选择）。"""
+
+    name = (place.name or "").strip()
+    query = _clean_place_reply(keywords)
+    if not name or not query:
+        return 0.0
+    score = 0.0
+    if name == query:
+        score += 100
+    if query in name:
+        score += 40
+    elif name in query:
+        score += 30
+    chars = {ch for ch in query if ch.strip()}
+    if chars:
+        score += 20 * sum(1 for ch in chars if ch in name) / len(chars)
+    if _place_is_specific(name):
+        score += 5
+    return score
+
+
+def _order_candidates(keywords: str, places: list[Place]) -> list[Place]:
+    """追问顺序：交通枢纽按“出站口/上车点优先、地铁站最后”，其余按贴合度。"""
+
+    ordered = _dedupe_places(places)
+    if _is_hub(keywords):
+        ordered.sort(key=_hub_rank)
+    else:
+        ordered.sort(key=lambda place: _place_score(keywords, place), reverse=True)
+    return ordered
+
+
+def _needs_place_choice(keywords: str, candidates: list[Place], label: str) -> str | None:
+    """判断搜索结果能不能直接当点位用。
+
+    "choose"：多条都和用户说的一致，必须让用户自己选；
+    "more"：命中的是一片地方或一栋楼，要用户再给具体位置；
+    None：已经落到具体点，可以直接用。
+    """
+
+    if not candidates:
+        return "more"
+    matched = [place for place in candidates if _name_matches(keywords, place.name)]
+    if len(matched) >= 2:
+        return "choose"
+    top = candidates[0]
+    if _place_is_specific(top.name):
+        return None
+    if _is_vague_area(keywords):
+        return "more"
+    if label == "起点" and _is_vague_place(keywords):
+        return "more"
+    return None
+
+
+_NONCOMMITTAL_HINTS = ("随便", "都行", "都可以", "你定", "你看着办", "无所谓", "不知道", "哪个都")
+_AFFIRMATIVE_HINTS = ("可以", "行", "好", "对", "是", "没问题", "确认", "就这个", "就这样")
+
+
+def _is_noncommittal(text: str) -> bool:
+    """用户是否放弃了选择（"随便""都行"），这种情况只能给建议、不能替他拍板。"""
+
+    value = (text or "").strip()
+    return any(hint in value for hint in _NONCOMMITTAL_HINTS)
+
+
+def _is_affirmative(text: str) -> bool:
+    value = (text or "").strip()
+    if not value or _is_noncommittal(value):
+        return False
+    return any(hint in value for hint in _AFFIRMATIVE_HINTS)
+
+
+def _pick_candidate_by_rules(answer: str, candidates: list[Place]) -> Place | None:
+    """按序号/名称/方位把用户的话对上候选，对不上返回 None，交给模型判断。"""
+
+    text = (answer or "").strip()
+    if not text:
+        return None
+    for index, word in enumerate(("一", "二", "三", "四", "五"), start=1):
+        if f"第{word}" in text and index <= len(candidates):
+            return candidates[index - 1]
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if digits:
+        index = int(digits[0])
+        if 1 <= index <= len(candidates):
+            return candidates[index - 1]
+    hits = [place for place in candidates if place.name and place.name in text]
+    if len(hits) == 1:
+        return hits[0]
+    for word in ("南", "北", "东", "西"):
+        if word in text:
+            side = [place for place in candidates if word in (place.name or "")]
+            if len(side) == 1:
+                return side[0]
+    # "北广场网约车上车点"这种说法：候选名里通常只有"北广场""上车点"片段
+    for place in candidates:
+        name = place.name or ""
+        for sep in ("-", "—", "(", ")", "（", "）", " "):
+            name = name.replace(sep, " ")
+        parts = [part for part in name.split() if len(part) >= 2]
+        if any(part in text for part in parts):
+            return place
+    return None
+
+_PLACE_PREFIXES = ("不对", "不是", "错了", "我说的是", "应该是", "我要去", "我想去", "我要从", "我从", "从", "去")
+_PLACE_SUFFIXES = ("出发", "上车", "走吧")
+
+
+def _clean_place_reply(text: str) -> str:
+    """把「不对，是从福田香格里拉大酒店出发」清洗成「福田香格里拉大酒店」。"""
+
+    cleaned = text.strip()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _PLACE_PREFIXES:
+            if cleaned.startswith(prefix) and len(cleaned) > len(prefix):
+                cleaned = cleaned[len(prefix) :].lstrip("，,。 ")
+                changed = True
+    for suffix in _PLACE_SUFFIXES:
+        if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+            cleaned = cleaned[: -len(suffix)]
+    return cleaned.strip("，,。 ")
+
+
+def _name_matches(keywords: str, name: str) -> bool:
+    """跨城回退时校验候选地名是否真的对应查询词。
+
+    不限城市搜索会把「东沙湖邻里中心」匹配成「北京通州站」这种毫不相干的点，
+    进而真的在异地叫车。这里要求两名字符有足够重合才接受。
+    """
+
+    query = _clean_place_reply(keywords)
+    for mark in ("（", "("):
+        index = query.find(mark)
+        if index > 0:
+            query = query[:index]
+    query = query.strip()
+    if not query or not name:
+        return False
+    if query in name or name in query:
+        return True
+    # 地名的首字通常是关键区分（苏州站 vs 北京通州站），首字不在候选里就当没匹配上
+    if query[0] not in name:
+        return False
+    chars = {ch for ch in query if ch.strip()}
+    hits = sum(1 for ch in chars if ch in name)
+    return hits >= max(2, len(chars) // 2 + 1)
+
+
+def _quick_pick(text: str, products: list[ProductOption]) -> ProductOption | None:
+    """用户直接说出车型名称时跳过 LLM，缩短语音应答间隔。
+
+    只在命中明确的车型名（或其简写）时生效，任何否定或不确定的说法都交回 LLM。
+    """
+
+    normalized = "".join(text.split())
+    if not normalized or any(hint in normalized for hint in _NEGATIVE_HINTS):
+        return None
+
+    best: tuple[int, ProductOption] | None = None
+    for product in products:
+        for alias in _aliases(product.name):
+            if alias and alias in normalized:
+                if best is None or len(alias) > best[0]:
+                    best = (len(alias), product)
+    if best is not None:
+        return best[1]
+
+    # 语音识别常把车型名听差一个字（惊喜特价→精品特价），用字符重合度兜底，
+    # 否则会回一句"列表里没有这个车型"，用户就得重说一遍。
+    fuzzy: tuple[float, ProductOption] | None = None
+    for product in products:
+        chars = {ch for ch in product.name.strip() if ch.strip()}
+        if len(chars) < 2:
+            continue
+        hits = sum(1 for ch in chars if ch in normalized)
+        ratio = hits / len(chars)
+        if hits >= 2 and ratio >= 0.5 and (fuzzy is None or ratio > fuzzy[0]):
+            fuzzy = (ratio, product)
+    return fuzzy[1] if fuzzy is not None else None
+
+
+def _aliases(name: str) -> list[str]:
+    """车型名及其口语简写：特惠快车 -> 特惠，优选快车 -> 优选。"""
+
+    name = name.strip()
+    if not name:
+        return []
+    aliases = [name]
+    for suffix in ("快车", "专车", "车"):
+        if name.endswith(suffix) and len(name) > len(suffix):
+            aliases.append(name[: -len(suffix)])
+            break
+    return aliases

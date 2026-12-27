@@ -1,0 +1,8 @@
+httpx>=0.27
+# 所有自然语言理解都依赖 LLM（必须配置 API Key）
+openai>=1.40
+# HTTP 服务（Dify 风格 API）
+fastapi>=0.115
+uvicorn>=0.30
+# 读取 .env 配置
+python-dotenv>=1.0
