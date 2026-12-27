@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -235,28 +236,30 @@ class Engine:
         else:
             located = self._locate(cfg)
             city = city or _normalize_city(located.city)
-            label = self.service.reverse_geocode(_fmt(located.lng), _fmt(located.lat))
-            origin = Place(
-                name=label or "我的位置",
-                address=f"{_fmt(located.lng)},{_fmt(located.lat)}",
-                lng=_fmt(located.lng),
-                lat=_fmt(located.lat),
-                city=located.city,
-            )
+            info = self._reverse_geocode_info(located)
+            # 逆地理编码只用来取城市和兜底地址：它给的是"…工业园区白塘路"这样一条街，
+            # 街从几百米到几公里长，不能当上车点。真正的点位要另外去周边搜。
+            candidates = self._pickup_candidates(located, info)
             # 系统定位不带城市时，用 LLM 从地址中提取，避免后续搜索用“全国”报错。
-            if not city and label:
+            if not city and info:
                 city = _normalize_city(
-                    self.llm.interpret_city_reply(label, self.conversation()).get("city")
+                    self.llm.interpret_city_reply(
+                        info.get("address") or info.get("formatted_address") or "",
+                        self.conversation(),
+                    ).get("city")
                 )
             self._step(
                 1,
                 total,
-                f"定位成功：{origin.name}（{origin.lng},{origin.lat}，{located.source}）",
+                f"定位成功：{_fmt(located.lng)},{_fmt(located.lat)}（{located.source}），"
+                f"附近点位：{'、'.join(place.name for place in candidates) or '无'}",
                 speak=False,
             )
             if "IP" in located.source:
                 self.emit("警告：当前为 IP 定位，位置可能不准确，请确认或输入新的起点。")
-            origin, city = yield from self._confirm_origin(origin, cfg, city)
+            origin, city = yield from self._confirm_located_origin(
+                located, candidates, info, cfg, city
+            )
             if origin is None:
                 self.emit("已终止叫车流程。")
                 result["status"] = "aborted"
@@ -449,7 +452,8 @@ class Engine:
 
     # ------------------------------------------------------------------ 内部
     def _locate(self, cfg: FlowConfig) -> Located:
-        self.emit("未指定起点，正在读取定位...")
+        # 不再先念一句"未指定起点，正在读取定位…"：定位一般 1 秒内就回来，
+        # 那句话本身要念 3 秒，用户只能干等。
         return self.locator(
             explicit=cfg.device_location,
             fixed=self.settings.fixed_location if cfg.server_location else None,
@@ -671,6 +675,95 @@ class Engine:
             return None
         return candidates[index - 1]
 
+    def _reverse_geocode_info(self, located: Located) -> dict:
+        """逆地理编码：只用于取城市和兜底地址，不直接拿去当起点名。"""
+
+        detail = getattr(self.service, "reverse_geocode_info", None)
+        info: dict = {}
+        if callable(detail):
+            info = detail(_fmt(located.lng), _fmt(located.lat)) or {}
+        if not info.get("formatted_address"):
+            label = self.service.reverse_geocode(_fmt(located.lng), _fmt(located.lat))
+            if label:
+                info.setdefault("formatted_address", label)
+                info.setdefault("address", label)
+        return info
+
+    def _pickup_candidates(self, located: Located, info: dict) -> list[Place]:
+        """用定位坐标搜附近能上车的点位（小区门、停车场、公交站、商业街）。"""
+
+        finder = getattr(self.service, "nearby_places", None)
+        if not callable(finder):
+            return []
+        keyword = _road_keyword(info.get("address") or "") or _road_keyword(
+            info.get("formatted_address") or ""
+        )
+        if not keyword:
+            return []
+        try:
+            places = finder(_fmt(located.lng), _fmt(located.lat), keyword)
+        except (MCPError, DidiServiceError):
+            return []
+        return _order_pickup_points(places)[:2]
+
+    def _confirm_located_origin(
+        self,
+        located: Located,
+        candidates: list[Place],
+        info: dict,
+        cfg: FlowConfig,
+        city: str | None,
+    ) -> tuple[Place | None, str | None]:
+        """定位得到的起点必须确认，且只说一句话；附近有多个点就让用户挑。"""
+
+        if not candidates:
+            # 附近没搜到点位（例如体验版不支持周边搜索）：退回用定位地址确认，
+            # 但只念到道路名，不念"省+市+区"整串。
+            origin = Place(
+                name=_short_place_name(info) or "当前位置",
+                address=f"{_fmt(located.lng)},{_fmt(located.lat)}",
+                lng=_fmt(located.lng),
+                lat=_fmt(located.lat),
+                city=located.city or city,
+            )
+            return (yield from self._confirm_origin(origin, cfg, city))
+
+        names = [place.name for place in candidates]
+        if cfg.yes:
+            return candidates[0], city
+        if not cfg.interactive:
+            raise UserInputError(
+                f"已按定位找到附近的上车点：{'、'.join(names)}，"
+                "请确认后重试：交互模式可直接确认，非交互模式请加 --yes 或显式指定 --origin。"
+            )
+
+        question = _pickup_question(names)
+        while True:
+            answer = yield from self._ask(question)
+            if answer is None:
+                return None, city
+            chosen = _pick_candidate_by_rules(answer, candidates)
+            if chosen is None and _is_affirmative(answer):
+                chosen = candidates[0]
+            if chosen is not None:
+                return chosen, city
+            if _is_noncommittal(answer):
+                suggestion = candidates[0]
+                reply = yield from self._ask(f"那我建议您从{suggestion.name}上车，可以吗？")
+                if reply is None:
+                    return None, city
+                if _is_affirmative(reply):
+                    return suggestion, city
+                answer = reply
+            keywords = _clean_place_reply(answer)
+            if not keywords:
+                question = "您从哪儿上车？说个门口或楼下的名字就行："
+                continue
+            # 用户说了别的地方：按正常地点搜索处理，不再猜
+            near = f"{_fmt(located.lng)},{_fmt(located.lat)}"
+            place, city = yield from self._search_place(keywords, city, near, "起点", cfg)
+            return place, city
+
     def _confirm_origin(
         self, origin: Place, cfg: FlowConfig, city: str | None
     ) -> tuple[Place | None, str | None]:
@@ -684,9 +777,9 @@ class Engine:
                 "请确认后重试：交互模式可直接确认，非交互模式请加 --yes 或显式指定 --origin。"
             )
 
-        self.emit("请确认出发位置：")
-        self.emit(f"  {origin.name}（{origin.lng},{origin.lat}）")
-        question = "直接回车使用该位置，或说出新的起点名称："
+        # 只说目的地时，直接问一句"是不是从定位的地方出发"，用户答"是"就继续，
+        # 不再让用户从头报一遍起点；地名是逆地理编码出来的，坐标不念。
+        question = f"您是从{origin.name}出发吗？"
         while True:
             answer = yield from self._ask(question)
             data = self.llm.interpret_origin_reply(answer, origin, self.conversation())
@@ -1163,6 +1256,99 @@ def _order_candidates(keywords: str, places: list[Place]) -> list[Place]:
     else:
         ordered.sort(key=lambda place: _place_score(keywords, place), reverse=True)
     return ordered
+
+
+_ROAD_PATTERN = re.compile(r"[\u4e00-\u9fa5]{2,6}(?:大道|路|街|巷|弄)")
+# 行政区划层级：地址里切掉省市区镇街道，剩下的才是能搜周边的一级
+_ADMIN_SPLIT = re.compile(r"省|自治区|市|区|县|镇|街道|乡")
+# "工业园区白塘路"这类前缀对搜索和播报都没有意义
+_AREA_PREFIXES = ("经济开发区", "工业园区", "开发区", "高新区", "新区", "城区")
+# 排序用的“像不像上车点”：小区门/停车场最好，路口、门牌号最差（只决定先念哪个）
+_PICKUP_KEYWORDS = (
+    "出入口",
+    "上车点",
+    "门",
+    "停车场",
+    "公交站",
+    "地铁",
+    "广场",
+    "大厦",
+    "商业街",
+    "中心",
+    "口",
+    "栋",
+    "幢",
+)
+
+
+def _road_keyword(address: str) -> str:
+    """从地址里取最后一级道路名（"…吴中区工业园区白塘路" → "白塘路"）。"""
+
+    value = (address or "").strip()
+    if not value:
+        return ""
+    tail = _ADMIN_SPLIT.split(value)[-1].strip()
+    for prefix in _AREA_PREFIXES:
+        if tail.startswith(prefix) and len(tail) > len(prefix):
+            tail = tail[len(prefix) :]
+    if tail.endswith(("大道", "路", "街", "巷", "弄")):
+        return tail
+    # 最后一段带着门牌号（"白塘路33号"）时，从里面再取一次道路名
+    hits = _ROAD_PATTERN.findall(value)
+    return hits[-1] if hits else ""
+
+
+def _short_place_name(info: dict) -> str:
+    """兜底确认时念的名字：优先楼栋/POI 名，其次最后一级道路名。"""
+
+    for key in ("display_name", "address_all", "address", "formatted_address"):
+        value = str(info.get(key) or "").strip()
+        if not value:
+            continue
+        if key == "display_name":
+            return value
+        road = _road_keyword(value)
+        if road:
+            return road
+    return ""
+
+
+def _pickup_rank(place: Place) -> int:
+    name = place.name or ""
+    for index, word in enumerate(_PICKUP_KEYWORDS):
+        if word in name:
+            return index
+    return len(_PICKUP_KEYWORDS)
+
+
+def _order_pickup_points(places: list[Place]) -> list[Place]:
+    """先按“像不像上车点”分档，同档内保持接口给的距离顺序；同坐标只留一个。
+
+    周边搜索最近的点常常是楼下的餐厅、便利店，那不是一个上车点；
+    而"XX-东门""XX-停车场"才是。分档只决定先念哪个，绝不代替用户选。
+    """
+
+    ordered = sorted(places, key=_pickup_rank)
+    seen: set[tuple[str, str]] = set()
+    result: list[Place] = []
+    for place in ordered:
+        key = (place.lng, place.lat)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(place)
+    return result
+
+
+def _pickup_question(names: list[str]) -> str:
+    """确认起点只念一句：两个候选封顶，越短越好。"""
+
+    values = [name for name in names if name][:2]
+    if not values:
+        return "您从哪儿上车？"
+    if len(values) == 1:
+        return f"您是从{values[0]}上车吗？"
+    return f"您是从{values[0]}还是{values[1]}上车吗？"
 
 
 def _needs_place_choice(keywords: str, candidates: list[Place], label: str) -> str | None:

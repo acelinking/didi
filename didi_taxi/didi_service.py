@@ -233,18 +233,66 @@ class DidiService:
     def reverse_geocode(self, lng: str, lat: str) -> str | None:
         """尽力获取地址名；体验版不支持该工具时返回 None。"""
 
+        info = self.reverse_geocode_info(lng, lat)
+        return info.get("formatted_address") or None
+
+    def reverse_geocode_info(self, lng: str, lat: str) -> dict[str, Any]:
+        """逆地理编码的完整结果：地址、点位名、城市。
+
+        只拿 formatted_address 会得到"苏州市江苏省苏州市吴中区…白塘路"这种
+        带省份、城市重复的街道串：念出来又长又不是上车点。display_name 才是
+        离坐标最近的楼栋/POI，address 则是后面找附近上车点的搜索词来源。
+        """
+
         try:
             text = self.client.call_tool("maps_regeocode", {"location": f"{lng},{lat}"})
         except Exception:
-            return None
+            return {}
         if not text or any(word in text for word in ("不支持", "失败", "错误", "error")):
-            return None
+            return {}
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
-            single_line = text.strip()
-            return single_line[:60] if len(single_line) <= 60 and "\n" not in single_line else None
-        return _find_address(data)
+            line = text.strip()
+            return {"formatted_address": line[:60]} if line and "\n" not in line else {}
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        if not isinstance(data, dict) or data.get("status") == "fail":
+            return {}
+        return {
+            "address": str(data.get("address") or "").strip(),
+            "address_all": str(data.get("address_all") or "").strip(),
+            "display_name": str(data.get("display_name") or "").strip(),
+            "formatted_address": str(
+                data.get("formatted_address") or data.get("address") or ""
+            ).strip(),
+            "city": str(data.get("city") or "").strip() or None,
+        }
+
+    def nearby_places(
+        self, lng: str, lat: str, keywords: str, radius: int = 500
+    ) -> list[Place]:
+        """定位点周边的 POI（maps_place_around），按距离由近到远。
+
+        滴滴没有"推荐上车点"工具：逆地理编码只给一条街名，而一条街几百米到
+        几公里长，根本不是一个上车点。能落到具体点位的只有周边搜索——
+        小区的大门、停车场、公交站、商业街。
+        """
+
+        if not keywords:
+            return []
+        try:
+            text = self.client.call_tool(
+                "maps_place_around",
+                {
+                    "keywords": keywords,
+                    "location": f"{lng},{lat}",
+                    "max_distance": str(radius),
+                },
+            )
+        except Exception:
+            return []
+        return parse_nearby_places(text, radius)
 
     def estimate(self, origin: Place, destination: Place) -> Estimate:
         text = self.client.call_tool(
@@ -295,20 +343,37 @@ class DidiService:
         return OrderResult(order_id, extract_status(text), text)
 
 
-def _find_address(data: Any) -> str | None:
-    keys = ("formatted_address", "address", "display_name", "regeocode", "name")
-    if isinstance(data, dict):
-        for key in keys:
-            value = data.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        for value in data.values():
-            found = _find_address(value)
-            if found:
-                return found
-    elif isinstance(data, list):
-        for item in data:
-            found = _find_address(item)
-            if found:
-                return found
-    return None
+def parse_nearby_places(text: str, radius: int = 500) -> list[Place]:
+    """解析周边搜索：只留搜索半径内的点，按距离由近到远。"""
+
+    items = _unwrap_place_list(text)
+    scored: list[tuple[float, int, Place]] = []
+    for index, item in enumerate(items):
+        location = item.get("location") or {}
+        lng = location.get("lng", item.get("lng"))
+        lat = location.get("lat", item.get("lat"))
+        if lng is None or lat is None:
+            continue
+        try:
+            distance = float(item.get("distance"))
+        except (TypeError, ValueError):
+            distance = float(radius)
+        if radius and distance > radius:
+            continue
+        name = str(
+            item.get("display_name") or item.get("name") or item.get("address") or ""
+        ).strip()
+        if not name:
+            continue
+        address = str(item.get("address_all") or item.get("address") or "")
+        item_city = str(item.get("city") or "") or None
+        scored.append(
+            (
+                distance,
+                index,
+                Place(name, address, _fmt_coord(lng), _fmt_coord(lat), item_city),
+            )
+        )
+
+    scored.sort(key=lambda entry: (entry[0], entry[1]))
+    return [entry[2] for entry in scored]

@@ -248,10 +248,48 @@ class EngineFlowTest(unittest.TestCase):
 
         result = engine.execute(intent, cfg)
 
-        self.assertTrue(any("使用该位置" in message for message in prompts))
+        # 确认起点只念一句，不再先播"未指定起点，正在读取定位…"再补一长串改口说明
+        self.assertTrue(any("您是从当前位置出发吗" in message for message in prompts))
         self.assertTrue(any(call[0] == "origin" for call in llm.calls))
-        self.assertEqual(result["origin"]["name"], "我的位置")
+        self.assertEqual(result["origin"]["name"], "当前位置")
         self.assertIn("estimate", [call[0] for call in service.calls])
+
+    def test_located_origin_uses_nearby_pickup_point(self):
+        """起点要落到能上车的点位（某个门/停车场），不能拿一条街名当上车点。"""
+
+        class PickupService(FakeService):
+            def reverse_geocode_info(self, lng, lat):
+                return {
+                    "address": "江苏省苏州市吴中区工业园区白塘路",
+                    "display_name": "白塘景苑一2期-37幢",
+                    "formatted_address": "苏州市江苏省苏州市吴中区工业园区白塘路",
+                }
+
+            def nearby_places(self, lng, lat, keywords, radius=500):
+                self.calls.append(("nearby_places", keywords))
+                return [
+                    Place("好彩头新加坡料理(白塘店)", "", "120.7384", "31.3348", "苏州市"),
+                    Place("白塘景苑-东门", "", "120.7431", "31.3346", "苏州市"),
+                    Place("白塘景苑-停车场", "", "120.7405", "31.3354", "苏州市"),
+                    Place("白塘景苑商业街", "", "120.7385", "31.3344", "苏州市"),
+                ]
+
+        service = PickupService()
+        prompts = []
+        engine = make_engine(
+            service,
+            FakeLLM(),
+            prompt=lambda message: prompts.append(message) or "第一个",
+        )
+
+        result = engine.execute(ride_intent(origin=None), flow(auto=True, dry_run=True))
+
+        self.assertIn(("nearby_places", "白塘路"), service.calls)
+        # 一句话、两个候选问完，最近的餐厅不应挤掉小区大门
+        self.assertEqual(
+            prompts[0], "您是从白塘景苑-东门还是白塘景苑-停车场上车吗？"
+        )
+        self.assertEqual(result["origin"]["name"], "白塘景苑-东门")
 
     def test_located_origin_blocks_non_interactive_without_yes(self):
         service = FakeService()
@@ -562,7 +600,7 @@ class EngineFlowTest(unittest.TestCase):
         self.assertTrue(origin_histories)
         contents = [entry["content"] for entry in origin_histories[0]]
         self.assertTrue(any("东沙湖邻里中心" in text for text in contents))
-        self.assertTrue(any("请确认出发位置" in text for text in contents))
+        self.assertTrue(any("您是从" in text for text in contents))
 
     def test_missing_device_location_non_interactive_errors(self):
         service = FakeService()
