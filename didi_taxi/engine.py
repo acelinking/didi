@@ -630,19 +630,38 @@ class Engine:
         candidates: list[Place],
         cfg: FlowConfig,
     ):
-        """多个候选并存时必须让用户自己选，绝不默认取第一条。"""
+        """多个候选并存时必须让用户自己选，绝不默认取第一条。
+
+        唯一的例外是用户已经说到具体楼栋号（"白塘景苑20幢""3号楼"）：这时
+        再让他从一列名字里挑一遍纯属折腾，直接收敛到最相近的那一条，
+        只做一句确认（"我理解是XXX，对吗？"）。
+        """
 
         names = "、".join(place.name for place in candidates[:3])
+        closest = _pick_closest_place(keywords, candidates)
+        if closest is not None and not cfg.interactive:
+            return closest
         if not cfg.interactive:
             raise FlowError(
                 f"{label}「{keywords}」匹配到多个位置（{names}），"
                 "无法自动选择具体点位，请用更完整的名称指定。"
             )
-        for attempt in range(2):
-            self.emit(f"{keywords}附近有多个位置：{names}。")
-            answer = yield from self._ask("你要选哪个位置？请说名称或序号：")
-            if answer is None:
+        first_answer: str | None = None
+        if closest is not None:
+            self.emit(f"我理解是{closest.name}，对吗？")
+            first_answer = yield from self._ask("对的话就说可以，也可以直接说别的楼栋号：")
+            if first_answer is None:
                 return None
+            if _is_affirmative(first_answer):
+                return closest
+        for attempt in range(2):
+            if first_answer is not None:
+                answer, first_answer = first_answer, None
+            else:
+                self.emit(f"{keywords}附近有多个位置：{names}。")
+                answer = yield from self._ask("你要选哪个位置？请说名称或序号：")
+                if answer is None:
+                    return None
             if _is_noncommittal(answer):
                 suggestion = candidates[0]
                 self.emit(f"那我建议{suggestion.name}，可以吗？")
@@ -652,7 +671,13 @@ class Engine:
                 if _is_affirmative(reply):
                     return suggestion
                 answer = reply
-            chosen = _pick_candidate_by_rules(answer, candidates)
+            # 带楼栋号时先按楼栋号挑：否则"29幢"会被当成序号 2 选到第二条候选
+            if _has_building_number(answer):
+                chosen = _pick_closest_place(answer, candidates)
+                if chosen is None:
+                    chosen = _pick_candidate_by_rules(answer, candidates)
+            else:
+                chosen = _pick_candidate_by_rules(answer, candidates)
             if chosen is None:
                 chosen = self._pick_candidate_by_llm(answer, candidates)
             if chosen is not None:
@@ -1351,6 +1376,63 @@ def _pickup_question(names: list[str]) -> str:
     return f"您是从{values[0]}还是{values[1]}上车吗？"
 
 
+# 具体楼栋号：用户已经说到"3幢""20幢""5号楼"这种能钉死到一栋楼的说法
+_BUILDING_TOKEN = re.compile(
+    r"(?:[0-9]+|[一二三四五六七八九十百零]+)\s*(?:号楼|号院|单元|幢|栋|室)"
+)
+
+
+def _norm_building(token: str) -> str:
+    return re.sub(r"\s+", "", token or "").replace("栋", "幢").replace("号楼", "幢")
+
+
+def _has_building_number(text: str) -> bool:
+    return bool(_BUILDING_TOKEN.search(text or ""))
+
+
+def _overlap_ratio(left: str, right: str) -> float:
+    """两个名字的字重合度（按较长的一边归一），0~1。"""
+
+    if not left or not right:
+        return 0.0
+    pool = list(right)
+    hit = 0
+    for ch in left:
+        if ch in pool:
+            pool.remove(ch)
+            hit += 1
+    return hit / max(len(left), len(right))
+
+
+def _pick_closest_place(text: str, candidates: list[Place]) -> Place | None:
+    """用户说的是"地名+楼栋号"时，从候选里挑最相近的一个。
+
+    楼栋号必须对上（说 20 幢不能挑成 29 幢），再按小区名的字重合度挑；
+    挑不出来返回 None，交给原来的"列候选让用户选"流程兜底。
+    """
+
+    core = _clean_place_reply(text).replace(" ", "")
+    if not core or not candidates:
+        return None
+    user_building = _BUILDING_TOKEN.search(core)
+    user_token = _norm_building(user_building.group(0)) if user_building else ""
+    user_base = _BUILDING_TOKEN.sub("", core) if user_building else core
+    best: Place | None = None
+    best_score = 0.0
+    for place in candidates:
+        name = place.name or ""
+        cand_building = _BUILDING_TOKEN.search(name)
+        cand_token = _norm_building(cand_building.group(0)) if cand_building else ""
+        base = name.split("-")[0].split("(")[0].split("（")[0]
+        base = _BUILDING_TOKEN.sub("", base)
+        score = _overlap_ratio(user_base, base) if user_base and base else 0.0
+        if user_token and cand_token:
+            score += 0.6 if user_token == cand_token else -0.4
+        if score > best_score:
+            best, best_score = place, score
+    return best if best_score >= 0.6 else None
+
+
 def _needs_place_choice(keywords: str, candidates: list[Place], label: str) -> str | None:
     """判断搜索结果能不能直接当点位用。
 
@@ -1385,9 +1467,15 @@ def _is_noncommittal(text: str) -> bool:
     return any(hint in value for hint in _NONCOMMITTAL_HINTS)
 
 
+_NEGATIVE_HINTS = ("不对", "不是", "不要", "不用", "不行", "不可以", "错了", "并非")
+
+
 def _is_affirmative(text: str) -> bool:
     value = (text or "").strip()
     if not value or _is_noncommittal(value):
+        return False
+    # "不是，是29幢"里有"是"字，但这是在否定，不能当同意
+    if any(hint in value for hint in _NEGATIVE_HINTS):
         return False
     return any(hint in value for hint in _AFFIRMATIVE_HINTS)
 
