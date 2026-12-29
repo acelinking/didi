@@ -256,7 +256,7 @@ class Engine:
                 speak=False,
             )
             if "IP" in located.source:
-                self.emit("警告：当前为 IP 定位，位置可能不准确，请确认或输入新的起点。")
+                self.emit("现在用的是网络定位，位置可能不太准，请您说一下从哪里上车。")
             origin, city = yield from self._confirm_located_origin(
                 located, candidates, info, cfg, city
             )
@@ -463,7 +463,7 @@ class Engine:
     def _ask_destination(self, clarification: str | None) -> str | None:
         """目的地缺失时，让 LLM 从用户的每一句补充里提取目的地。"""
 
-        question = clarification or "请告诉我你要去哪里："
+        question = clarification or "请问您要去哪里？"
         while True:
             answer = yield from self._ask(question)
             data = self.llm.interpret_destination_reply(answer, self.conversation())
@@ -472,13 +472,13 @@ class Engine:
             destination = (data.get("destination") or "").strip()
             if destination:
                 return destination
-            self.emit(data.get("message") or "请告诉我具体的目的地。")
-            question = "请告诉我具体的目的地："
+            self.emit(data.get("message") or "请问您要去哪里？")
+            question = "请问您要去哪里？"
 
     def _ask_origin(self, clarification: str | None) -> str | None:
         """没有终端定位坐标时，让 LLM 从用户回复中提取出发地。"""
 
-        question = clarification or "请告诉我你的出发位置："
+        question = clarification or "请问您从哪里出发？"
         while True:
             answer = yield from self._ask(question)
             data = self.llm.interpret_origin_text(answer, self.conversation())
@@ -487,8 +487,8 @@ class Engine:
             origin = (data.get("origin") or "").strip()
             if origin:
                 return origin
-            self.emit(data.get("message") or "请告诉我具体的出发位置。")
-            question = "请告诉我具体的出发位置："
+            self.emit(data.get("message") or "请问您从哪里出发？")
+            question = "请问您从哪里出发？"
 
     def _ask_city(self, question: str) -> str | None:
         """城市缺失或城市无效时，用 LLM 从用户回复中提取城市。"""
@@ -500,10 +500,10 @@ class Engine:
                 return None
             city = _normalize_city(data.get("city"))
             if city:
-                self.emit(f"已使用城市：{city}")
+                self.emit(f"好的，城市按{city}来。")
                 return city
-            self.emit(data.get("message") or "请告诉我城市名称，例如：苏州。")
-            question = "请告诉我城市名称："
+            self.emit(data.get("message") or "请问在哪个城市？")
+            question = "请问在哪个城市？"
 
     def _search_place(
         self,
@@ -530,7 +530,7 @@ class Engine:
                         f"缺少可用的城市信息，无法搜索{label}「{keywords}」。请用 --city 指定城市。"
                     ) from exc
                 search_city = yield from self._ask_city(
-                    f"搜索{label}时没有找到城市，请告诉我你在哪个城市："
+                    f"没找到{label}所在的城市，请问在哪个城市？"
                 )
                 if search_city is None:
                     return None, None
@@ -588,11 +588,11 @@ class Engine:
                     if _mentions_city(keywords, place_city):
                         # 用户自己说了外地城市名（"到苏州火车站"），这不是同音听错。
                         # 再念一遍"深圳没有找到…"只会让人困惑，直接把城市跟过去。
-                        self.emit(f"已按{place_city}的{place.name}继续。")
+                        self.emit(f"好的，就按{place_city}的{place.name}来。")
                         return place, place_city
                     if guard_rounds >= 1:
                         # 已经反问过一次，用户仍指向这里，就按他的意思继续
-                        self.emit(f"已按{place_city}的{place.name}继续。")
+                        self.emit(f"好的，就按{place_city}的{place.name}来。")
                         return place, _normalize_city(search_city)
                     guard_rounds = 1
                     message = (
@@ -605,8 +605,8 @@ class Engine:
                         )
                     self.emit(message)
                     answer = yield from self._ask(
-                        f"你要去的是{place_city}的{place.name}吗？"
-                        f"如果是，直接说是；如果不是，请重新说一下{label}："
+                        f"请问是{place_city}的{place.name}吗？"
+                        f"是的话就说可以，不是的话再说一下{label}："
                     )
                     if answer is None:
                         return None, None
@@ -616,7 +616,7 @@ class Engine:
 
             if cfg.interactive and search_city is None:
                 search_city = yield from self._ask_city(
-                    f"没有找到{label}「{keywords}」，请告诉我城市名称："
+                    f"没有找到{label}「{keywords}」，请问在哪个城市？"
                 )
                 if search_city is None:
                     return None, None
@@ -634,7 +634,7 @@ class Engine:
 
         唯一的例外是用户已经说到具体楼栋号（"白塘景苑20幢""3号楼"）：这时
         再让他从一列名字里挑一遍纯属折腾，直接收敛到最相近的那一条，
-        只做一句确认（"我理解是XXX，对吗？"）。
+        只做一句确认（"请问是XXX吗？"）。
         """
 
         names = "、".join(place.name for place in candidates[:3])
@@ -648,8 +648,8 @@ class Engine:
             )
         first_answer: str | None = None
         if closest is not None:
-            self.emit(f"我理解是{closest.name}，对吗？")
-            first_answer = yield from self._ask("对的话就说可以，也可以直接说别的楼栋号：")
+            self.emit(f"请问是{closest.name}吗？")
+            first_answer = yield from self._ask("是的话就说可以，不是的话再说一下具体位置：")
             if first_answer is None:
                 return None
             if _is_affirmative(first_answer):
@@ -659,13 +659,13 @@ class Engine:
                 answer, first_answer = first_answer, None
             else:
                 self.emit(f"{keywords}附近有多个位置：{names}。")
-                answer = yield from self._ask("你要选哪个位置？请说名称或序号：")
+                answer = yield from self._ask("您选哪个位置？说名称或序号都行：")
                 if answer is None:
                     return None
             if _is_noncommittal(answer):
                 suggestion = candidates[0]
                 self.emit(f"那我建议{suggestion.name}，可以吗？")
-                reply = yield from self._ask("可以就说可以，也可以直接说别的名字：")
+                reply = yield from self._ask("可以就说可以，想换别的直接说名字：")
                 if reply is None:
                     return None
                 if _is_affirmative(reply):
@@ -683,7 +683,7 @@ class Engine:
             if chosen is not None:
                 return chosen
             if attempt == 0:
-                self.emit("没听清说的是哪一个，请从刚才那几个名字里选一个。")
+                self.emit("没听清，您从刚才那几个名字里挑一个吧。")
         self.emit("具体位置还是没确定，先不叫车了，想好了再说一次。")
         return None
 
@@ -816,8 +816,8 @@ class Engine:
             if decision == "replace":
                 replacement = (data.get("origin") or "").strip()
                 if not replacement:
-                    self.emit(data.get("message") or "请告诉我新的起点名称。")
-                    question = "请告诉我新的起点名称："
+                    self.emit(data.get("message") or "那您说一下新的起点在哪里。")
+                    question = "请问从哪里上车？"
                     continue
                 chosen, city = yield from self._search_place(
                     replacement, city, None, "起点", cfg
@@ -825,13 +825,13 @@ class Engine:
                 if chosen is None:
                     if city is None:
                         return None, None
-                    self.emit(f"找不到起点「{replacement}」，请换个更具体的名称。")
-                    question = "请再告诉我一个新的起点名称："
+                    self.emit(f"找不到起点「{replacement}」，麻烦说得再具体一点。")
+                    question = "请问从哪里上车？"
                     continue
-                self.emit(f"已使用新起点：{chosen.name}（{chosen.lng},{chosen.lat}）")
+                self.emit(f"好的，从{chosen.name}上车。")
                 return chosen, city
-            self.emit(data.get("message") or "请确认是否使用该出发位置。")
-            question = "请确认是否使用该出发位置，或输入新的起点名称："
+            self.emit(data.get("message") or "请问用这个位置上车可以吗？")
+            question = "请问用这个位置上车可以吗？想换的话直接说新的起点："
 
     def _select_product(
         self,
@@ -861,16 +861,14 @@ class Engine:
     def _choose_product_interactive(
         self, products: list[ProductOption], preference: str | None
     ) -> ProductOption | None:
-        self.emit("请选择车型（可输入序号、车型名称，或用任何说法描述你的偏好）：")
+        self.emit("您要坐哪种车？说名字或者序号都行：")
         for index, product in enumerate(products, start=1):
-            self.emit(
-                f"  {index}. {product.name} 约 {_price(product)}（品类代码 {product.category}）"
-            )
-        question = "请输入你的选择："
+            self.emit(f"  {index}. {product.name} 约 {_price(product)}")
+        question = "您选哪种车？"
         while True:
             raw = yield from self._ask(question)
             if not raw.strip():
-                question = "请明确选择一种车型（序号、名称或偏好都可以）："
+                question = "您选哪种车？说名字或者序号都行："
                 continue
             quick = _quick_pick(raw, products)
             if quick is not None:
@@ -883,16 +881,16 @@ class Engine:
             option = _pick_category(data.get("category"), products)
             if option is not None:
                 return option
-            self.emit(data.get("message") or "没太理解你的选择，请换种说法。")
-            question = "请输入你的选择："
+            self.emit(data.get("message") or "没听清您想坐哪种车，再说一次？")
+            question = "您选哪种车？"
 
     def _confirm(self, action: str, summary: dict) -> bool:
         """发单/取消确认：由 LLM 判断用户回复是同意、拒绝还是需要追问。"""
 
         if action == "create_order":
-            question = "确认发单？请直接说明你的决定："
+            question = "现在发单吗？"
         else:
-            question = "确认取消订单？请直接说明你的决定："
+            question = "确定取消这个订单吗？"
         while True:
             answer = yield from self._ask(question)
             data = self.llm.interpret_confirmation(
@@ -903,7 +901,7 @@ class Engine:
                 return True
             if confirmed is False:
                 return False
-            self.emit(data.get("message") or "请明确回复是否确认。")
+            self.emit(data.get("message") or "是就说是，不是就说不是。")
 
     def _print_estimate(self, estimate: Estimate) -> None:
         for product in estimate.products:
@@ -1023,7 +1021,10 @@ class Engine:
                 return
             if not keep:
                 return
-            if stop.wait(min(interval, remaining)):
+            # 被限流时拉长间隔接着查：订单在途好几分钟，停掉就再也收不到
+            # "司机已接单"这类变化（实测整单漏播，还反过来问用户要继续等吗）。
+            wait = max(interval, 60) if seen.pop("slow", False) else interval
+            if stop.wait(min(wait, remaining)):
                 return
 
     def _monitor_tick(self, order_id: str, seen: dict) -> bool:
@@ -1032,6 +1033,12 @@ class Engine:
         try:
             current = self.service.query_order(order_id)
         except (MCPError, DidiServiceError) as exc:
+            lowered = str(exc).lower()
+            if "quota" in lowered or "rate limit" in lowered:
+                # 限流不是订单错误：不能累计失败次数把推送停掉，只记日志、慢点再查
+                self.emit(f"  查询订单被限流，稍后继续：{exc}", speak=False)
+                seen["slow"] = True
+                return True
             seen["failures"] = int(seen.get("failures") or 0) + 1
             if seen["failures"] >= 3:
                 self.emit(f"订单状态推送已停止：{exc}")
