@@ -15,6 +15,10 @@ from .models import Action, Estimate, Intent, OrderResult, Place, ProductOption
 
 _TERMINAL_STATUS = ("已完成", "已取消", "已结束", "行程结束", "订单完成", "已支付", "已到达")
 
+# 起点/终点反复说不清时最多让用户重说几次。方言识别容易把地名听错，
+# 两次就放弃太早了（实测用户连着重说两次被直接终止叫车）。
+CHOICE_ATTEMPTS = 5
+
 
 class FlowError(RuntimeError):
     """流程执行错误。"""
@@ -85,6 +89,8 @@ class Engine:
         self._monitor: threading.Thread | None = None
         self._monitor_stop: threading.Event | None = None
         self._monitor_order_id: str | None = None
+        # 本次流程是否已经播过具体的终止原因
+        self._custom_abort = False
 
     # ------------------------------------------------------------------ 会话
     def intent_context(self) -> dict:
@@ -135,6 +141,24 @@ class Engine:
 
     def shutdown(self) -> None:
         self._stop_monitor()
+
+    def _emit_abort_notice(self) -> None:
+        """流程中止：具体原因如果已经播过，就不再补一句干巴巴的"已终止"。"""
+
+        if self._custom_abort:
+            self._custom_abort = False
+            return
+        self.emit("已终止叫车流程。")
+
+    def _emit_unresolved_place(self, label: str) -> None:
+        """重试到上限仍定不下来时，把终止原因说清楚。"""
+
+        what = "出发地点" if label == "起点" else "目的地"
+        self.emit(
+            f"现在无法定位您说的{what}，先终止本次叫车。"
+            "您可以稍后重新叫车，从推荐的地点中选择一个。"
+        )
+        self._custom_abort = True
 
     # ------------------------------------------------------------------ 入口
     def execute(self, intent: Intent, cfg: FlowConfig) -> dict:
@@ -194,6 +218,8 @@ class Engine:
             "intent_source": intent.source,
             "dry_run": cfg.dry_run,
         }
+        # 中止原因已经单独播过（"无法定位您说的出发地点…"）时，不再补一句"已终止叫车流程"
+        self._custom_abort = False
 
         city = _normalize_city(cfg.city or intent.city or self.settings.city)
 
@@ -202,7 +228,7 @@ class Engine:
         if not destination_text and cfg.interactive:
             destination_text = yield from self._ask_destination(intent.clarification)
             if destination_text is None:
-                self.emit("已终止叫车流程。")
+                self._emit_abort_notice()
                 result["status"] = "aborted"
                 return result
         if not destination_text:
@@ -218,7 +244,7 @@ class Engine:
                 )
             origin_text = yield from self._ask_origin(intent.clarification)
             if origin_text is None:
-                self.emit("已终止叫车流程。")
+                self._emit_abort_notice()
                 result["status"] = "aborted"
                 return result
 
@@ -228,7 +254,7 @@ class Engine:
             )
             if origin is None:
                 if city is None:
-                    self.emit("已终止叫车流程。")
+                    self._emit_abort_notice()
                     result["status"] = "aborted"
                     return result
                 raise FlowError(f"找不到起点「{origin_text}」，请换个更具体的名称。")
@@ -261,7 +287,7 @@ class Engine:
                 located, candidates, info, cfg, city
             )
             if origin is None:
-                self.emit("已终止叫车流程。")
+                self._emit_abort_notice()
                 result["status"] = "aborted"
                 return result
         result["origin"] = origin.to_dict()
@@ -276,7 +302,7 @@ class Engine:
         )
         if destination is None:
             if city is None:
-                self.emit("已终止叫车流程。")
+                self._emit_abort_notice()
                 result["status"] = "aborted"
                 return result
             raise FlowError(f"找不到目的地「{destination_text}」，请换个更具体的名称。")
@@ -309,7 +335,7 @@ class Engine:
         )
         option = yield from self._select_product(estimate.products, preference, cfg)
         if option is None:
-            self.emit("已终止叫车流程。")
+            self._emit_abort_notice()
             result["status"] = "aborted"
             return result
 
@@ -346,7 +372,7 @@ class Engine:
                 "trace_id": estimate.trace_id,
             }
             if not (yield from self._confirm("create_order", summary)):
-                self.emit("已终止叫车流程。")
+                self._emit_abort_notice()
                 result["status"] = "aborted"
                 return result
 
@@ -561,8 +587,8 @@ class Engine:
                     # 否则播报的地名和实际上下车点会完全不是一回事
                     # （实测“苏州工业园区”的坐标落在现代大厦）。
                     detail_rounds += 1
-                    if detail_rounds > 2:
-                        self.emit("位置还是不够具体，先不叫车了，想好了再叫我。")
+                    if detail_rounds > CHOICE_ATTEMPTS:
+                        self._emit_unresolved_place(label)
                         return None, None
                     if not cfg.interactive:
                         raise FlowError(
@@ -654,7 +680,7 @@ class Engine:
                 return None
             if _is_affirmative(first_answer):
                 return closest
-        for attempt in range(2):
+        for attempt in range(CHOICE_ATTEMPTS):
             if first_answer is not None:
                 answer, first_answer = first_answer, None
             else:
@@ -682,9 +708,9 @@ class Engine:
                 chosen = self._pick_candidate_by_llm(answer, candidates)
             if chosen is not None:
                 return chosen
-            if attempt == 0:
+            if attempt < CHOICE_ATTEMPTS - 1:
                 self.emit("没听清，您从刚才那几个名字里挑一个吧。")
-        self.emit("具体位置还是没确定，先不叫车了，想好了再说一次。")
+        self._emit_unresolved_place(label)
         return None
 
     def _pick_candidate_by_llm(self, answer: str, candidates: list[Place]) -> Place | None:
@@ -1487,18 +1513,30 @@ def _is_affirmative(text: str) -> bool:
     return any(hint in value for hint in _AFFIRMATIVE_HINTS)
 
 
+_CN_NUMERALS = {
+    "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9,
+}
+# 整句只有一个序号才算"选第几个"：允许"2""第二个""选2""就3吧"
+_ORDINAL_ONLY = re.compile(
+    r"^[就选要是我]*(?:第)?([1-9一二两三四五六七八九])(?:个|号|条|项)?[吧了的。，,！!]*$"
+)
+
+
 def _pick_candidate_by_rules(answer: str, candidates: list[Place]) -> Place | None:
     """按序号/名称/方位把用户的话对上候选，对不上返回 None，交给模型判断。"""
 
     text = (answer or "").strip()
     if not text:
         return None
-    for index, word in enumerate(("一", "二", "三", "四", "五"), start=1):
-        if f"第{word}" in text and index <= len(candidates):
-            return candidates[index - 1]
-    digits = "".join(ch for ch in text if ch.isdigit())
-    if digits:
-        index = int(digits[0])
+    # 只有整句就是一个序号（"2""第二个""选2"）才把它当选项序号。
+    # "白塘景苑12期""18号楼"里的数字是地名的一部分：按旧规则取首位数字，
+    # 用户明确说的"一二期东门"会被错配成第一条候选（实测被认成商业街）。
+    cleaned = _clean_place_reply(text).replace(" ", "")
+    ordinal = _ORDINAL_ONLY.match(cleaned)
+    if ordinal:
+        value = ordinal.group(1)
+        index = int(value) if value.isdigit() else _CN_NUMERALS[value]
         if 1 <= index <= len(candidates):
             return candidates[index - 1]
     hits = [place for place in candidates if place.name and place.name in text]
@@ -1519,8 +1557,26 @@ def _pick_candidate_by_rules(answer: str, candidates: list[Place]) -> Place | No
             return place
     return None
 
-_PLACE_PREFIXES = ("不对", "不是", "错了", "我说的是", "应该是", "我要去", "我想去", "我要从", "我从", "从", "去")
+_PLACE_PREFIXES = (
+    "不对", "不是", "错了", "我说的是", "应该是", "我的起点是", "起点是",
+    "我要去", "我想去", "我要从", "我想从", "我是从", "我是在", "我是要",
+    "我在", "我从", "从", "去",
+)
 _PLACE_SUFFIXES = ("出发", "上车", "走吧")
+
+_DIGIT_TO_CN = {
+    "0": "零", "1": "一", "2": "二", "3": "三", "4": "四", "5": "五",
+    "6": "六", "7": "七", "8": "八", "9": "九",
+}
+_PHASE_DIGITS = re.compile(r"(\d+)(?=\s*期)")
+
+
+def _phase_digits_to_cn(text: str) -> str:
+    """ASR 常把"一二期"写成"12期"，按位还原成中文，否则搜不到真实点位名。"""
+
+    return _PHASE_DIGITS.sub(
+        lambda match: "".join(_DIGIT_TO_CN[ch] for ch in match.group(1)), text
+    )
 
 
 def _clean_place_reply(text: str) -> str:
@@ -1537,7 +1593,7 @@ def _clean_place_reply(text: str) -> str:
     for suffix in _PLACE_SUFFIXES:
         if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
             cleaned = cleaned[: -len(suffix)]
-    return cleaned.strip("，,。 ")
+    return _phase_digits_to_cn(cleaned.strip("，,。 "))
 
 
 def _name_matches(keywords: str, name: str) -> bool:
