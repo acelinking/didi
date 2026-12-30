@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from didi_taxi.cli import _exit_session
+from didi_taxi import engine as engine_module
 from didi_taxi.config import Settings
 from didi_taxi.didi_service import DidiServiceError
 from didi_taxi.engine import Engine, FlowConfig, SessionState, UserInputError
@@ -174,6 +175,13 @@ def ride_intent(**overrides):
 
 
 class EngineFlowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # 搜索结果现在是进程级缓存（跨对话省地图额度），用例之间必须清掉：
+        # 否则前一个用例缓存的空结果会让后面的 search_place 断言看不到调用。
+        # 同时把搜索节流关掉，单元测试不需要真的等 1 秒。
+        engine_module._SEARCH_CACHE.clear()
+        engine_module._SEARCH_MIN_INTERVAL = 0.0
+
     def test_dry_run_auto_uses_llm_choice(self):
         service = FakeService()
         llm = FakeLLM(
