@@ -23,6 +23,7 @@ from .intent import IntentParser
 from .llm import LLMClient, LLMError, LLMUnavailable
 from .location import LocationError
 from .mcp_client import MCPClient, MCPError
+from .tencent_places import TencentPlaces
 
 app = FastAPI(title="Didi Taxi Dify API", version="0.1.0")
 
@@ -172,7 +173,11 @@ def _create_conversation(user: str, inputs: dict[str, Any]) -> Conversation:
                     del conversation.events[:-200]
 
     conversation.engine = Engine(
-        DidiService(client),
+        DidiService(
+            client,
+            tencent=TencentPlaces.from_settings(settings),
+            provider=settings.map_provider,
+        ),
         settings,
         llm,
         emit=emit,

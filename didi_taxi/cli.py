@@ -11,6 +11,7 @@ from .intent import IntentParser
 from .llm import LLMClient, LLMError, LLMUnavailable
 from .location import LocationError
 from .mcp_client import MCPClient, MCPError
+from .tencent_places import TencentPlaces
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -109,7 +110,12 @@ def main(argv: list[str] | None = None) -> int:
     emit = (lambda message: print(message, file=sys.stderr)) if args.json else print
     state = SessionState()
     client = MCPClient(settings.mcp_url, timeout=settings.http_timeout)
-    engine = Engine(DidiService(client), settings, llm, emit=emit, state=state)
+    engine = Engine(
+        DidiService(
+            client,
+            tencent=TencentPlaces.from_settings(settings),
+            provider=settings.map_provider,
+        ), settings, llm, emit=emit, state=state)
 
     try:
         if interactive:

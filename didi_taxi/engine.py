@@ -115,6 +115,9 @@ class SessionState:
     origin: Place | None = None
     destination: Place | None = None
     product: str | None = None
+    # 设备定位所在城市：起点永远按这个城市搜。目的地跨城（上海虹桥）之后
+    # city 会变成上海，如果拿它搜起点就会出现"上海没有找到白塘景苑东门"
+    home_city: str | None = None
 
 
 class Engine:
@@ -415,8 +418,15 @@ class Engine:
                 return result
 
         if origin_text:
+            # 起点优先按设备所在城市搜：用户这句话里若提到外地城市（"去上海虹桥火车站"），
+            # 意图城市会被解析成目的地城市，拿它搜起点只会搜出"上海没有白塘景苑东门"。
+            origin_city = city
+            if city and cfg.device_location:
+                device_city = self._device_city(cfg)
+                if device_city and device_city != city:
+                    origin_city = device_city
             origin, city = yield from self._search_place(
-                origin_text, city, None, "起点", cfg
+                origin_text, origin_city, None, "起点", cfg
             )
             if origin is None:
                 if city is None:
@@ -425,9 +435,14 @@ class Engine:
                     return result
                 raise FlowError(f"找不到起点「{origin_text}」，请换个更具体的名称。")
             self._step(1, total, f"起点：{origin.name}（{origin.lng},{origin.lat}）", speak=False)
+            if not self.state.home_city and city:
+                self.state.home_city = city
         else:
             located = self._locate(cfg)
             city = city or _normalize_city(located.city)
+            if not self.state.home_city and city:
+                # 记住设备所在城市：后面用户跨城去上海，起点还得回苏州搜
+                self.state.home_city = city
             info = self._reverse_geocode_info(located)
             # 逆地理编码只用来取城市和兜底地址：它给的是"…工业园区白塘路"这样一条街，
             # 街从几百米到几公里长，不能当上车点。真正的点位要另外去周边搜。
@@ -708,6 +723,15 @@ class Engine:
             allow_server=cfg.server_location,
         )
 
+    def _device_city(self, cfg: FlowConfig) -> str:
+        """设备定位所在城市；拿不到就返回空串，调用方退回意图城市。"""
+
+        try:
+            located = self._locate(cfg)
+        except Exception:
+            return ""
+        return _normalize_city(located.city) if located else ""
+
     def _ask_destination(self, clarification: str | None) -> str | None:
         """目的地缺失时，让 LLM 从用户的每一句补充里提取目的地。"""
 
@@ -764,10 +788,22 @@ class Engine:
         """搜索地点；城市缺失或服务端报 CITY_NOT_FOUND 时，让 LLM 引导用户补充城市。"""
 
         search_city = _normalize_city(city)
+        if label in ("起点", "上车点"):
+            # 起点在城市这件事上永远跟着设备走：目的地跨到上海以后，city 已经变成上海，
+            # 再拿上海去搜"白塘景苑东门"就是"上海没有找到起点…最接近的是苏州的…"。
+            home_city = self.state.home_city or (
+                self._device_city(cfg) if cfg.device_location else ""
+            )
+            if home_city:
+                search_city = home_city
         guard_rounds = 0
         detail_rounds = 0
         verify_rounds = 0
         while True:
+            if search_city:
+                # "苏州的白塘景苑东门""上海的虹桥火车站"：城市前缀留在搜索词里，
+                # 名字贴合度会被拉低（9 个字里只中 6 个），白白多问一轮
+                keywords = _strip_city_prefix(keywords, search_city)
             request_city = search_city or "全国"
             try:
                 places = self._search_with_retry(keywords, request_city, near)
@@ -789,16 +825,35 @@ class Engine:
                     return None, None
                 continue
 
-            if not places and search_city:
-                # 用户说的地点可能就在别的城市（定位在深圳、目的地是苏州火车站），
-                # 限定城市必然搜不到。先不限城市再搜一次，命中外地后走下面的跨城确认，
-                # 而不是直接回“深圳没有苏州火车站”。
-                try:
-                    fallback = self._search_with_retry(keywords, "全国", near)
-                except (MCPError, DidiServiceError):
-                    fallback = []
-                # 名字对不上就不要（否则会出现"苏州叫车、订单落在北京"）
-                places = [p for p in fallback if _name_matches(keywords, p.name)]
+            cross_city = False
+            if search_city:
+                # 用户说的地点可能就在别的城市（定位在苏州、目的地是上海虹桥火车站）：
+                # 限定城市搜出来的全是"沾边但不叫这个名字"的点（虹桥/虹桥酒店…），
+                # 这里按名字贴合度判断，贴不上就放开城市再搜一次。
+                best = max(
+                    (_name_score(_strip_point_words(keywords), place.name) for place in places),
+                    default=0.0,
+                )
+                if not places or best < 0.7:
+                    try:
+                        fallback = self._search_with_retry(keywords, "全国", near)
+                    except (MCPError, DidiServiceError):
+                        fallback = []
+                    # 名字对不上就不要（否则会出现"苏州叫车、订单落在北京"）。
+                    # 再加一道：外地命中必须"用户自己说了那个城市"，或者候选名里
+                    # 原样包含查询词——否则"学校用车"会匹配到潍坊的"…用车点…学院…"
+                    matched = [
+                        place
+                        for place in fallback
+                        if _name_matches(keywords, place.name)
+                        and (
+                            _mentions_city(keywords, place.city)
+                            or _clean_place_reply(keywords) in (place.name or "")
+                        )
+                    ]
+                    if matched:
+                        places = matched
+                        cross_city = True
 
             if places:
                 candidates = _dedupe_places(places)[:5]
@@ -811,19 +866,76 @@ class Engine:
                     and not _point_words(keywords)
                 ):
                     candidates = self._hub_destination_candidates(
-                        keywords, candidates, search_city, near
+                        keywords,
+                        candidates,
+                        # 全国搜来的候选，补搜也得放开城市，否则一个都补不到
+                        None if cross_city else search_city,
+                        near,
                     )
                 preset: Place | None = None
                 # 地名校验：搜索结果和用户说的对不上（方言、ASR 把"一二期"听成"127"）
                 # 时不写入状态，先问一句"是不是 XX"，认可了才用。
                 # 比对前先去掉"出发平台/东门"这类点位词：枢纽名对得上就算对得上。
                 match_key = _strip_point_words(keywords)
+                if not candidates:
+                    # 搜索一条都没返回（"苏州火车站二楼"这种组合地图常给空）：
+                    # 不能在空列表上取 [0]，直接让用户换个说法
+                    verify_rounds += 1
+                    if verify_rounds > CHOICE_ATTEMPTS:
+                        self._emit_unresolved_place(label)
+                        return None, None
+                    self.emit(
+                        f"没找到{_short_place_text(keywords)}，"
+                        "您再说一次具体名称，或者换个附近的地标？"
+                    )
+                    answer = yield from self._ask(f"请再说一次{label}的名称：")
+                    if answer is None:
+                        return None, None
+                    kind = self._gate_place_answer(answer)
+                    if kind == "abort":
+                        self._abort_now()
+                        return None, None
+                    if kind == "other":
+                        # "是的是的""现在不需要""什么"这类不是地名：拿去搜只会搜出
+                        # "是阿绳阿的民宿""联动云用车点潍坊学院…"这种噪音
+                        self.emit("没听清，麻烦说一下具体的路名或者小区名。")
+                        answer = yield from self._ask(f"请再说一次{label}的名称：")
+                        if answer is None:
+                            return None, None
+                        kind = self._gate_place_answer(answer)
+                        if kind == "abort":
+                            self._abort_now()
+                            return None, None
+                        if kind != "place":
+                            self._emit_unresolved_place(label)
+                            return None, None
+                    keywords = _clean_place_reply(answer) or answer
+                    continue
                 if not any(_name_matches(match_key, place.name) for place in candidates):
                     verify_rounds += 1
                     if verify_rounds > CHOICE_ATTEMPTS:
                         self._emit_unresolved_place(label)
                         return None, None
                     suggestion = _order_candidates(keywords, candidates, label)[0]
+                    if _name_score(match_key, suggestion.name) < 0.5:
+                        # 候选全是"沾边"的点（"是不是满是福德HomeBar(打浦桥店)"就是这么来的）：
+                        # 名字根本对不上时不要拿一个不相干的地点去问，直接让用户重说
+                        self.emit(
+                            f"没找到{_short_place_text(keywords)}，"
+                            "您再说一次具体名称，或者换个附近的地标？"
+                        )
+                        answer = yield from self._ask(f"请再说一次{label}的名称：")
+                        if answer is None:
+                            return None, None
+                        kind = self._gate_place_answer(answer)
+                        if kind == "abort":
+                            self._abort_now()
+                            return None, None
+                        if kind == "other":
+                            self.emit("没听清，麻烦说一下具体的路名或者小区名。")
+                            continue
+                        keywords = _clean_place_reply(answer) or keywords
+                        continue
                     if not cfg.interactive:
                         raise FlowError(
                             f"没有找到{label}「{keywords}」，最接近的是{suggestion.name}，"
@@ -841,6 +953,13 @@ class Engine:
                     if _is_affirmative(answer):
                         preset = suggestion
                     else:
+                        kind = self._gate_place_answer(answer)
+                        if kind == "abort":
+                            self._abort_now()
+                            return None, None
+                        if kind == "other":
+                            self.emit("没听清，麻烦说一下具体的路名或者小区名。")
+                            continue
                         keywords = _clean_place_reply(answer) or keywords
                         continue
                 if preset is not None:
@@ -914,6 +1033,11 @@ class Engine:
                     )
                     if answer is None:
                         return None, None
+                    if _is_affirmative(answer) and not _has_building_number(answer):
+                        # 用户答"是的/可以/就是这个"：说的就是这个外地候选，直接采纳并跟城市，
+                        # 不能再把"是的是的"当地名去重搜一遍（会搜出"没找到是是，是不是…"）
+                        self.emit(f"好的，就按{place_city}的{place.name}来。")
+                        return place, _normalize_city(place_city)
                     keywords = _clean_place_reply(answer) or keywords
                     continue
                 return place, _normalize_city(search_city or place_city)
@@ -941,6 +1065,46 @@ class Engine:
                 keywords = _clean_place_reply(answer) or keywords
                 continue
             return None, search_city
+
+    def _abort_now(self) -> None:
+        """用户放弃叫车：清槽位收尾，不再补"重新来：请说从哪里出发"。"""
+
+        self.emit("好的，这单先不叫了。")
+        self.state.origin = None
+        self.state.destination = None
+        self.state.product = None
+        self._pending_destination = None
+        self._estimate_override = None
+        self._custom_abort = True
+
+    def _abort_if_asked(self, answer: str) -> bool:
+        """等地点/选候选时用户说"先不叫了/不用了"：直接收尾，别再当地名去搜。"""
+
+        if not _is_abort(answer):
+            return False
+        self._abort_now()
+        return True
+
+    def _gate_place_answer(self, answer: str) -> str:
+        """判断这句话是不是地名：place / abort / other。
+
+        规则先行（覆盖"不需要用车""第一个""东门"这类绝大多数回答），
+        只有既不像地名也不像放弃的模糊句子才问一次模型，避免每句都多花一次 LLM。
+        """
+
+        raw = answer or ""
+        text = _clean_place_reply(raw) or raw
+        if _is_abort(text) or _is_abort(raw):
+            return "abort"
+        if _looks_like_place(text):
+            return "place"
+        classifier = getattr(self.llm, "classify_place_answer", None)
+        if callable(classifier) and getattr(self.llm, "available", False):
+            kind = classifier(raw)
+            if kind in ("place", "abort"):
+                return kind
+            return "other"
+        return "other"
 
     def _choose_place(
         self,
@@ -996,6 +1160,15 @@ class Engine:
             else:
                 # 一个候选都不含这个点位词：明确说"附近没有"，不再按普通候选问
                 missing_point = points[0]
+        # 用户这句话本身已经点名了某个候选（"白塘景苑东区的东门"→"白塘景苑东区-东门"，
+        # "苏州火车站2F进站口"→"苏州站(2F北进站口)"）：候选里能唯一定到一个就直接采纳。
+        # 他已经把这个位置说过一遍了，再念一遍候选列表让他挑就是重复追问。
+        if points or _has_building_number(keywords):
+            named = [
+                place for place in candidates if self._named_place(keywords, place.name)
+            ]
+            if len(named) == 1:
+                return self._accept_candidate(named[0], missing_point), city
         # 只问了一个具体点位（"是不是X"）时，用户回"可以/是的/对"就直接认这个
         yes_no_place: Place | None = (
             closest if closest is not None else (candidates[0] if len(candidates) == 1 else None)
@@ -1022,6 +1195,7 @@ class Engine:
         question: str | None = (
             _missing_point_message(missing_point, candidates) if missing_point else None
         )
+        researched = False
         for attempt in range(CHOICE_ATTEMPTS):
             if first_answer is not None:
                 answer, first_answer = first_answer, None
@@ -1045,6 +1219,14 @@ class Engine:
                 question = None
                 if answer is None:
                     return None, city
+                kind = self._gate_place_answer(answer)
+                if kind == "abort":
+                    self._abort_now()
+                    return None, None
+                if kind == "other" and not _is_affirmative(answer) and not _asks_for_others(answer):
+                    # "现在不需要用车/什么"这类不是候选名：别拿它去匹配、也别重念同一批候选
+                    self.emit("没听清，您报个序号或者说下名字就行。")
+                    continue
             if _asks_for_others(answer):
                 # 用户要听完整候选（"还有哪三个"）：把带序号的列表念一遍再问，
                 # 不当作"选不出来"，也不消耗 CHOICE_ATTEMPTS 的次数
@@ -1068,6 +1250,36 @@ class Engine:
                 if _is_affirmative(reply):
                     return self._accept_candidate(suggestion, missing_point), city
                 answer = reply
+            # 用户这次的回答已经把候选里的某一条点名了（"苏州火车站2F进站口"
+            # →"苏州站(2F北进站口)"）：直接采纳，别让规则挑到名字相近的别的点，
+            # 更不要因为"没对上"再念一遍同一批候选。
+            # 回答里带"2F/T2"这类字母数字标识时，先在候选里按标识收敛：
+            # 否则"苏州火车站2F进站口"会被规则挑成"苏州火车站南进站口"。
+            pool = candidates
+            marked: list[Place] = []
+            marks = re.findall(r"[0-9A-Za-z]{1,4}", answer or "")
+            if marks:
+                marked = [
+                    place
+                    for place in candidates
+                    if all(mark.lower() in (place.name or "").lower() for mark in marks)
+                ]
+                if marked:
+                    pool = marked
+            named = [place for place in pool if self._named_place(answer, place.name)]
+            if len(named) == 1:
+                return self._accept_candidate(named[0], missing_point), city
+            if marks and not marked and not researched:
+                # 回答里带了候选全都没有的标识（"苏州火车站2F进站口"里的 2F）：
+                # 按这句话重搜一次，别让规则硬挑一个名字相近的点（实测被挑成"南进站口"）
+                retext = _clean_place_reply(answer) or answer
+                if retext and retext != keywords:
+                    researched = True
+                    place, new_city = yield from self._search_place(
+                        retext, city, near, label, cfg
+                    )
+                    if place is not None:
+                        return place, new_city or city
             # 先按候选本身匹配（名称/点位词/序号/方位）：能对上就是在回答候选
             if _has_building_number(answer):
                 chosen = _pick_closest_place(answer, candidates)
@@ -1089,6 +1301,15 @@ class Engine:
                     self._lookup(_clean_place_reply(answer) or keywords, city, near),
                     answer_points,
                 )
+                if not fresh:
+                    # 回答只有"东门"这种点位词，单搜点位词什么也搜不到：
+                    # 把它拼回原地名再搜一次（"白塘景苑"+"东门"），
+                    # 否则会误答"附近没有东门"，而它明明就在同名小区里
+                    combined = f"{_short_place_text(keywords)}{answer_points[0]}"
+                    if combined != _strip_point_words(keywords):
+                        fresh = _filter_by_points(
+                            self._lookup(combined, city, near), answer_points
+                        )
                 if len(fresh) == 1:
                     return fresh[0], city
                 if fresh:
@@ -1117,8 +1338,37 @@ class Engine:
                         f"{_candidates_question([item.name for item in candidates[:2]])}"
                     )
                     continue
-            if answer_points and not _filter_by_points(candidates, answer_points):
-                # 依旧是在答候选，只是当前候选里没有这个门
+            if answer_points:
+                # 用户点名了具体点位：只在含该点位的候选里收敛，绝不交给模型
+                # 去挑名字最像的那个（实测"二楼出发口"被挑成模糊的"苏州火车站"）
+                focused = _filter_by_points(candidates, answer_points)
+                if len(focused) == 1:
+                    return self._accept_candidate(focused[0], missing_point), city
+                if focused:
+                    candidates = focused
+                    question = (
+                        f"{answer_points[0]}这边有："
+                        f"{_numbered_candidates(candidates)}，您要哪个？"
+                    )
+                    continue
+                # 先别急着说"附近没有"：把点位词拼回原地名再搜一次
+                # （"白塘景苑"+"东门"→"白塘景苑东门"），同名小区多半有这个门
+                if not researched:
+                    combined = f"{_short_place_text(keywords)}{answer_points[0]}"
+                    if combined != _strip_point_words(keywords):
+                        researched = True
+                        fresh = _filter_by_points(
+                            self._lookup(combined, city, near), answer_points
+                        )
+                        if len(fresh) == 1:
+                            return self._accept_candidate(fresh[0], missing_point), city
+                        if fresh:
+                            candidates = fresh[:5]
+                            question = (
+                                f"{answer_points[0]}这边有："
+                                f"{_numbered_candidates(candidates)}，您要哪个？"
+                            )
+                            continue
                 question = _missing_point_message(answer_points[0], candidates)
                 continue
             chosen = self._pick_candidate_by_llm(answer, candidates)
@@ -1279,20 +1529,25 @@ class Engine:
         """
 
         base = _short_place_text(keywords) or keywords
-        # 只收同一个车站的点：主搜索里出现的站名才认，别把"苏州园区站/苏州北站"混进来
-        tokens = _station_tokens(candidates) or {base}
-        merged = list(candidates)
+        # 站名只认用户说的那个站：腾讯的模糊搜索会顺带回"苏州火车北站/苏州园区火车站"，
+        # 若拿候选里的站名反推关键词，补搜就会把别的车站混进来（实测念出"苏州园区站"）。
+        tokens = _station_variants(base)
+        # 关键词清洗不干净（还残留"目的地/终点"这类前缀）时，token 一个候选都匹配不上，
+        # 会把搜到的候选全过滤成空、误报"没找到"。这里兜底保留原候选，不让补搜帮倒忙。
+        tokens = [token for token in tokens if not any(w in token for w in ("目的地", "终点", "出发"))]
+        if not tokens:
+            return candidates
 
-        # 补搜词优先用主搜索认出来的站名：用户说的可能是"苏州站的"这种带语尾的说法，
-        # 拿原话拼"苏州站的落客平台"一条都捞不到（实测只回停车场、售票处）。
-        queries: list[str] = []
-        for name in [base, *sorted(tokens, key=len, reverse=True)]:
-            if name and name not in queries:
-                queries.append(name)
+        def keep(place: Place) -> bool:
+            name = place.name or ""
+            return any(token in name for token in tokens) and not _is_noise_poi(name)
+
+        merged = [place for place in candidates if keep(place)]
+        queries = sorted(tokens, key=len, reverse=True)
 
         def add_from(query: str) -> None:
             for place in self._lookup(f"{query}落客平台", city, near):
-                if any(token in (place.name or "") for token in tokens):
+                if keep(place):
                     merged.append(place)
 
         # "落客平台"这一枪通常就能带回下客区/进站口；只有还缺下车点时才补第二枪，
@@ -1386,6 +1641,13 @@ class Engine:
             answer = yield from self._ask(question)
             if answer is None:
                 return None, city
+            # 用户已经点名了列表里的某个位置（"白塘景苑东门"对应候选"白塘景苑东区-东门"）：
+            # 直接采用，不能拿同一批候选再问一遍——他已经回答过这个问题了
+            named = [
+                item for item in candidates if self._named_place(answer, item.name)
+            ]
+            if len(named) == 1:
+                return named[0], city
             chosen = _pick_candidate_by_rules(answer, candidates)
             # 用户报了"XX的东门"，附近同一小区有好几个门/停车场时不要替他挑一个，
             # 把这两个念出来让他选（"白塘景苑-东门 还是 东区东门西侧停车场"）
@@ -1549,14 +1811,16 @@ class Engine:
         city: str | None = None,
         near: str | None = None,
     ) -> ProductOption | None:
-        self.emit("您要坐哪种车？说名字或者序号都行：")
+        # 播报里不念序号：网关会把"车型+价格"融成一句再念，序号会被丢掉，
+        # 剩下的"说序号都行"就是句空话，用户根本无号可选
+        self.emit("您要坐哪种车？说名字就行：")
         for index, product in enumerate(products, start=1):
             self.emit(f"  {index}. {product.name} 约 {_price(product)}")
         question = "您选哪种车？"
         while True:
             raw = yield from self._ask(question)
             if not raw.strip():
-                question = "您选哪种车？说名字或者序号都行："
+                question = "您选哪种车？说名字就行："
                 continue
             # 选车型时用户经常直接改口说地点：先按词表判断，别让 LLM 兜底成"没听清"
             handled, option = yield from self._handle_product_stage_reply(
@@ -1569,7 +1833,7 @@ class Engine:
                     return None
                 if option is not None:
                     return option
-                question = "您选哪种车？说名字或者序号都行："
+                question = "您选哪种车？说名字就行："
                 continue
             quick = _quick_pick(raw, products)
             if quick is not None:
@@ -2145,11 +2409,13 @@ def _hub_rank(place: Place) -> int:
 # 终点在枢纽时的排序：先能下车的地方，再是上车点/停车场，最后是出站口/地铁
 _DROPOFF_PRIORITY = (
     "落客", "下客", "出发平台", "进站口",
+    "广场",
     "网约车", "上车点",
     "停车场", "停车",
-    "出站口",
-    "地铁", "售票", "检票", "出口",
 )
+# 明显不是下车点：地铁站、售票处、充电站一律垫底，别排在"苏州火车站"前面
+_DROPOFF_DEMOTE = ("地铁", "售票", "检票", "出口", "充电", "派出所")
+_PLAIN_DROPOFF_RANK = 50
 
 
 def _destination_rank(place: Place) -> int:
@@ -2157,29 +2423,44 @@ def _destination_rank(place: Place) -> int:
     for index, word in enumerate(_DROPOFF_PRIORITY):
         if word in name:
             return index
-    return len(_DROPOFF_PRIORITY)
+    if any(word in name for word in _DROPOFF_DEMOTE):
+        return 100
+    return _PLAIN_DROPOFF_RANK
 
 
 # 能下车的点位词：用来判断补搜是否已经够用
 _DROPOFF_POINTS = ("落客", "下客", "出发平台", "进站口")
 
 
-def _station_tokens(places: list[Place]) -> set[str]:
-    """从主搜索结果里取站名（"苏州火车站-南广场出站口"→"苏州火车站"，并补"苏州站"）。"""
+def _station_variants(text: str) -> list[str]:
+    """同一车站的几种叫法："苏州火车站" ↔ "苏州站" ↔ "苏州高铁站"。"""
 
-    tokens: set[str] = set()
-    for place in places:
-        head = (place.name or "").split("-")[0].split("(")[0].split("（")[0].strip()
-        if len(head) < 2:
-            continue
-        tokens.add(head)
-        # 补搜用的是"苏州站落客平台"，主搜索给的是"苏州火车站…"：两种写法都收
-        for word in ("火车站", "高铁站", "汽车站", "客运站"):
-            if word in head:
-                short = head.replace(word, "站")
-                if len(short) >= 2:
-                    tokens.add(short)
-    return tokens
+    base = (text or "").strip()
+    variants: list[str] = []
+
+    def push(value: str) -> None:
+        value = value.strip()
+        if len(value) >= 2 and value not in variants:
+            variants.append(value)
+
+    push(base)
+    for word in ("火车站", "高铁站", "汽车站", "客运站"):
+        if word in base:
+            stripped = base.replace(word, "")
+            push(stripped + "站")
+            if word != "火车站":
+                push(stripped + "火车站")
+    if base.endswith("站") and "火车站" not in base and "高铁站" not in base:
+        push(base[:-1] + "火车站")
+    return variants
+
+
+# 名字里带这些的多半不是上下车点（腾讯搜"苏州火车站"会捎回酒店、派出所）
+_NOISE_POI_WORDS = ("酒店", "宾馆", "饭店", "公寓", "旅馆", "招待所", "派出所", "充电")
+
+
+def _is_noise_poi(name: str) -> bool:
+    return any(word in (name or "") for word in _NOISE_POI_WORDS)
 
 
 # 用户嘴里的具体点位词：说了这些词，候选名里就必须真的有它，
@@ -2187,8 +2468,9 @@ def _station_tokens(places: list[Place]) -> set[str]:
 _POINT_WORDS = (
     "东门", "西门", "南门", "北门", "东南门", "西南门", "东北门", "西北门",
     "南广场", "北广场", "东广场", "西广场",
-    "出发平台", "出发层", "到达层", "落客平台", "落客区", "落客点",
-    "进站口", "出站口", "出入口", "上车点", "下车点", "售票处", "停车场",
+    "出发平台", "出发层", "出发口", "到达层", "落客平台", "落客区", "落客点",
+    "进站口", "出站口", "出入口", "入口", "上车点", "上客点", "下车点", "下客点",
+    "售票处", "停车场", "航站楼",
 )
 
 
@@ -2489,10 +2771,11 @@ def _short_place_text(text: str) -> str:
 
 
 def _dedupe_places(places: list[Place]) -> list[Place]:
-    seen: set[tuple[str, str, str]] = set()
+    # 同名视为同一个点：主搜索与补搜的坐标常有几十米的差，念两遍"苏州火车站"没有意义
+    seen: set[str] = set()
     unique: list[Place] = []
     for place in places:
-        key = ((place.name or "").strip(), str(place.lng), str(place.lat))
+        key = (place.name or "").strip()
         if key in seen:
             continue
         seen.add(key)
@@ -2693,6 +2976,49 @@ def _is_noncommittal(text: str) -> bool:
 
 _NEGATIVE_HINTS = ("不对", "不是", "不要", "不用", "不行", "不可以", "错了", "并非")
 
+# 等地点回答的阶段没有 LLM 参与，全靠规则：用户说"先不叫了/不用了"必须能直接收尾，
+# 否则会被当地名丢进搜索（实测连念同一批候选，用户只能一直重复"不需要用车"）
+_ABORT_HINTS = (
+    "不需要用车", "不用叫车", "不叫了", "先不叫", "取消叫车", "不去了", "不用了",
+    "不需要了", "算了", "改天", "取消订单", "不打了", "先不要", "不要了",
+)
+
+
+def _is_abort(text: str) -> bool:
+    """用户是否在放弃这次叫车（不是在描述地点）。"""
+
+    value = (text or "").strip()
+    if not value or len(value) > 24:
+        return False
+    return any(hint in value for hint in _ABORT_HINTS)
+
+
+_PLACE_FEATURE_HINTS = (
+    "门", "站", "路", "街", "苑", "区", "号", "楼", "广场", "大厦", "机场", "小区",
+    "村", "镇", "县", "城", "园", "馆", "口", "中心", "酒店", "停车场", "附近",
+    "旁边", "对面", "东", "南", "西", "北", "幢", "弄", "巷", "大道", "广场",
+)
+# 这些词一出，基本可以断定不是在说地点（不用再花一次模型调用）
+_NON_PLACE_HINTS = (
+    "不需要", "不用", "不要", "不想", "取消", "算了", "改天", "不去了", "听不清",
+    "你说什么", "多少钱", "多久", "为什么", "怎么办", "好的", "可以", "是的", "嗯",
+)
+
+
+def _looks_like_place(text: str) -> bool:
+    value = (text or "").strip()
+    if len(value) < 2:
+        return False
+    if re.match(r"^(第?[一二三四五六七八九十0-9]{1,3}[个号条]?|[0-9]{1,2})$", value):
+        return True  # "第一个""2"这类序号回答
+    if any(hint in value for hint in _NON_PLACE_HINTS):
+        return False
+    if any(hint in value for hint in _PLACE_FEATURE_HINTS):
+        return True
+    # 没有地名特征词，但足够长（"白塘景苑"这类半截名字）
+    return len(value) >= 4
+
+
 
 def _is_affirmative(text: str) -> bool:
     value = (text or "").strip()
@@ -2788,9 +3114,13 @@ def _pick_candidate_by_rules(answer: str, candidates: list[Place]) -> Place | No
     return None
 
 _PLACE_PREFIXES = (
-    "不对", "不是", "错了", "我说的是", "应该是", "我的起点是", "起点是",
+    "不对", "不是", "错了", "我说的是", "应该是",
+    "我是主人", "主人是我", "是我本人", "我是机主", "是我是我",
+    "现在的话",
+    "目的地是", "终点是", "目的地", "终点", "上车点是", "下车点是",
+    "我的起点是", "起点是", "出发地是", "出发点是",
     "我要去", "我想去", "我要从", "我想从", "我是从", "我是在", "我是要",
-    "我在", "我从", "从", "去",
+    "我在", "我从", "从", "去", "现在",
 )
 _PLACE_SUFFIXES = ("出发", "上车", "走吧")
 
@@ -2812,7 +3142,8 @@ def _phase_digits_to_cn(text: str) -> str:
 def _clean_place_reply(text: str) -> str:
     """把「不对，是从福田香格里拉大酒店出发」清洗成「福田香格里拉大酒店」。"""
 
-    cleaned = text.strip()
+    # ASR 常把"目的地"听成"目地"，先归一，否则前缀永远剥不掉
+    cleaned = text.strip().replace("目地", "目的地")
     changed = True
     while changed:
         changed = False
@@ -2823,7 +3154,56 @@ def _clean_place_reply(text: str) -> str:
     for suffix in _PLACE_SUFFIXES:
         if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
             cleaned = cleaned[: -len(suffix)]
+    # "目的地是上海市的上海虹桥火车站"：城市名后面又重复了一遍地名，
+    # 去掉"上海市的"才不会拿整句去搜（实测整句搜出来全是沾边但不叫这个名字的点）。
+    # ASR 偶尔会把"的"吞掉，所以"市"和"的"都允许缺省一个。
+    repeat_city = re.match(
+        r"^(?P<city>[\u4e00-\u9fa5]{2,4})(?:市的|市|的)(?=.*(?P=city))", cleaned
+    )
+    if repeat_city:
+        cleaned = cleaned[repeat_city.end() :]
     return _phase_digits_to_cn(cleaned.strip("，,。 "))
+
+
+def _strip_city_prefix(keywords: str, city: str | None) -> str:
+    """去掉地名前的城市前缀（"苏州的白塘景苑东门" → "白塘景苑东门"）。"""
+
+    text = (keywords or "").strip()
+    if not text or not city:
+        return text
+    for name in {city, city.rstrip("市")}:
+        if not name:
+            continue
+        for prefix in (f"{name}的", f"{name}市"):
+            if text.startswith(prefix) and len(text) > len(prefix) + 1:
+                return text[len(prefix) :].lstrip("的")
+        # "苏州白塘景苑东门"（ASR/模型把"的"吃掉）：去掉城市名后剩下的还像个地名才去，
+        # "苏州火车站"这种以城市命名的枢纽不能去（剩下的"火车站"会搜出一堆别的站）
+        rest = text[len(name) :]
+        if text.startswith(name) and len(rest) >= 4 and not _is_hub(rest):
+            return rest
+    return text
+
+
+def _name_score(keywords: str, name: str) -> float:
+    """查询词与候选名的贴合度（0~1）：用来判断"本市搜出来的到底是不是你要的那个点"。"""
+
+    query = _clean_place_reply(keywords)
+    for mark in ("（", "("):
+        index = query.find(mark)
+        if index > 0:
+            query = query[:index]
+    query = query.strip()
+    if not query or not name:
+        return 0.0
+    chars = {ch for ch in query if ch.strip()}
+    if not chars:
+        return 0.0
+    # 注意不能反过来用"短名字出现在长查询里"当满分：用户说"上海虹桥火车站"时，
+    # 本市的"虹桥""虹桥村"都会命中，就会误判成本市已经找到了。
+    if query in name:
+        return 1.0
+    return sum(1 for ch in chars if ch in name) / len(chars)
 
 
 def _name_matches(keywords: str, name: str) -> bool:

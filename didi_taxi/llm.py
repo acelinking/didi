@@ -114,6 +114,16 @@ _PLACE_PICK_SYSTEM_PROMPT = """你在帮用户确认打车地点。places 是程
 
 只输出 JSON：{"index":整数或null,"message":字符串或null}。"""
 
+_PLACE_ANSWER_SYSTEM_PROMPT = """你在帮用户叫车。程序刚问了一个地点（上车点或目的地，或者让用户从候选里选一个），
+reply 是用户这一句回答。请判断它属于哪一类：
+
+- place：用户在说一个地点，包括半截名字（"白塘景苑"）、序号（"第二个"）、点位词（"东门""进站口"）；
+- abort：用户不想叫车了（"不用了""先不叫了""算了""改天""不去了""不需要用车"）；
+- other：其它情况（听不清的语气词、问价格/问进度、抱怨、和地点无关的话）。
+
+只输出 JSON：{"kind":"place"或"abort"或"other","message":字符串或null}。
+不要因为句子里出现"车""站"就判成 place，要看用户是不是在回答地点。"""
+
 
 class LLMUnavailable(RuntimeError):
     """未配置 LLM 或 LLM 返回不可用。"""
@@ -303,6 +313,20 @@ class LLMClient:
         if not isinstance(index, int) or index < 1 or index > len(options):
             return None
         return index
+
+    def classify_place_answer(self, text: str) -> str:
+        """判断用户对"请说地名"的回答是哪一类：place / abort / other。"""
+
+        try:
+            data = self._call_json(
+                _PLACE_ANSWER_SYSTEM_PROMPT,
+                json.dumps({"reply": text}, ensure_ascii=False),
+                max_tokens=120,
+            )
+        except LLMError:
+            return "other"
+        kind = _text(data.get("kind")).lower()
+        return kind if kind in ("place", "abort", "other") else "other"
 
     def interpret_order_update(
         self,

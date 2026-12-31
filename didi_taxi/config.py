@@ -108,6 +108,9 @@ class Settings:
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
     skip_cancel_confirm: bool = False
+    map_provider: str = "didi"
+    tencent_lbs_key: str | None = None
+    tencent_lbs_sk: str | None = None
 
     @classmethod
     def from_env(cls, mcp_env: str = "sandbox") -> "Settings":
@@ -139,4 +142,12 @@ class Settings:
             skip_cancel_confirm=(
                 os.environ.get("DIDI_SKIP_CANCEL_CONFIRM") or ""
             ).strip().lower() in ("1", "true", "yes", "on"),
+            map_provider=(os.environ.get("MAP_PROVIDER") or "didi").strip().lower(),
+            tencent_lbs_key=(os.environ.get("TENCENT_LBS_KEY") or "").strip() or None,
+            tencent_lbs_sk=(
+                os.environ.get("TENCENT_LBS_SecretKey")
+                or os.environ.get("TENCENT_LBS_SK")
+                or ""
+            ).strip()
+            or None,
         )

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from typing import Any
 
 from .mcp_client import MCPClient
 from .models import Estimate, OrderResult, Place, ProductOption
+from .tencent_places import TencentPlaces
 
 
 class DidiServiceError(RuntimeError):
@@ -220,10 +222,40 @@ def extract_status(text: str) -> str | None:
 class DidiService:
     """滴滴 MCP 工具的薄封装：负责参数拼装与结果解析。"""
 
-    def __init__(self, client: MCPClient) -> None:
+    def __init__(
+        self,
+        client: MCPClient,
+        tencent: TencentPlaces | None = None,
+        provider: str = "didi",
+    ) -> None:
         self.client = client
+        self.tencent = tencent
+        self.provider = (provider or "didi").strip().lower()
 
     def search_place(self, keywords: str, city: str | None, near: str | None = None) -> list[Place]:
+        if (
+            self.provider in ("tencent", "auto")
+            and self.tencent is not None
+            and self.tencent.available
+        ):
+            try:
+                items = self.tencent.search(keywords, city, near)
+                places = parse_places(
+                    json.dumps({"data": items}, ensure_ascii=False),
+                    keyword=keywords,
+                    city=city,
+                )
+                print(
+                    f"[MAP] 腾讯搜索「{keywords}」命中 {len(places)} 条",
+                    file=sys.stderr,
+                )
+                # 腾讯正常返回就到此为止：空结果是有效答案，不该再回头打滴滴的
+                # maps_textsearch（那边配额耗尽会直接抛错，把整轮对话带崩）
+                return places
+            except Exception as exc:  # 腾讯源任何异常都不影响滴滴源兜底
+                print(f"[MAP] 腾讯搜索「{keywords}」失败：{exc}", file=sys.stderr)
+                if self.provider == "tencent":
+                    raise
         arguments: dict[str, Any] = {"keywords": keywords, "city": city or "全国"}
         if near:
             arguments["location"] = near
