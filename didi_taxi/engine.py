@@ -2012,6 +2012,10 @@ class Engine:
             question = "现在发单吗？"
         else:
             question = "确定取消这个订单吗？"
+        # 用户明明要发单、却被语音识别吞成"现在不/现在不在"的情况，不能一次就终止整轮：
+        # 实测「现在发单」被识别成「现在不在」「现在不」，一句话就把起终点车型全丢了。
+        # 只有出现明确放弃词（取消/不叫了/算了/改天…）或连续两次拒绝才收尾。
+        misses = 0
         while True:
             answer = yield from self._ask(question)
             if action == "create_order" and _wants_reset_both(answer):
@@ -2042,6 +2046,15 @@ class Engine:
             if confirmed is True:
                 return True
             if confirmed is False:
+                if action == "create_order" and not _is_abort(answer):
+                    misses += 1
+                    if misses < 2:
+                        # 缺宾语的"不"很可能只是"发单"两个字被识别丢了，再确认一次
+                        self.emit(
+                            "您是要现在发单，还是先不叫了？说“发单”我就下单。"
+                        )
+                        question = "要现在发单吗？"
+                        continue
                 return False
             self.emit(
                 self._state_message(data.get("message"), "是就说是，不是就说不是。")

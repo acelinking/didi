@@ -101,6 +101,11 @@ _CONFIRM_SYSTEM_PROMPT = """你在判断用户对一次操作的确认结果。�
 - confirmed = false：明确拒绝或放弃
 - confirmed = null：意思不明确，此时 message 给出自然的追问
 
+电话语音识别会吞字，注意这两条：
+- 回复里出现「发单/下单/发吧/确认/可以/好」且没有否定词（不/别/不用/取消），confirmed = true；
+- 只回「不」「现在不」「不发」这类没有宾语的截断句（很可能是「现在发单」被识别丢了字），
+  confirmed 必须是 null，并在 message 里问一次「是要现在发单，还是先不叫了」。
+
 只输出 JSON：{"confirmed":true/false/null,"message":字符串或null}。不要猜测。
 history 是本次叫车会话的完整对话，请结合它理解用户当前回复。"""
 
