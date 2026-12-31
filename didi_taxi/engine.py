@@ -39,6 +39,9 @@ _SEARCH_COOLDOWN_MAX = 30.0
 _SEARCH_CACHE: dict[tuple[str, str, str], tuple[float, list]] = {}
 _SEARCH_CACHE_TTL = 600.0
 _SEARCH_CACHE_MAX = 200
+# 设备坐标 -> 所在城市。终端只给经纬度，跨城时要靠它决定起点用哪个城市搜，
+# 同一个坐标只逆地理一次（一次叫车里 _device_city 会被问好几次）。
+_DEVICE_CITY_CACHE: dict[str, str] = {}
 
 
 def _pace_search() -> None:
@@ -730,7 +733,30 @@ class Engine:
             located = self._locate(cfg)
         except Exception:
             return ""
-        return _normalize_city(located.city) if located else ""
+        if not located:
+            return ""
+        city = _normalize_city(located.city)
+        if city:
+            return city
+        # 终端设备只上报经纬度（city=None），而跨城时"起点该用哪个城市搜"全靠这个值：
+        # 拿不到就只能拿目的地城市去搜，结果是"上海没有找到起点白塘景苑东门"。
+        # 这里逆地理补一次，结果按坐标记住，同一单不会重复打枪。
+        key = f"{_fmt(located.lng)},{_fmt(located.lat)}"
+        if key in _DEVICE_CITY_CACHE:
+            return _DEVICE_CITY_CACHE[key]
+        info = self._reverse_geocode_info(located)
+        city = _normalize_city(info.get("city"))
+        if not city and info:
+            city = _normalize_city(
+                self.llm.interpret_city_reply(
+                    info.get("address") or info.get("formatted_address") or "",
+                    self.conversation(),
+                ).get("city")
+            )
+        if len(_DEVICE_CITY_CACHE) > 64:
+            _DEVICE_CITY_CACHE.clear()
+        _DEVICE_CITY_CACHE[key] = city
+        return city
 
     def _ask_destination(self, clarification: str | None) -> str | None:
         """目的地缺失时，让 LLM 从用户的每一句补充里提取目的地。"""
