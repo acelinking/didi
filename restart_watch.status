@@ -1,0 +1,5 @@
+﻿2026-12-31 13:17:30 watch start, waiting for quiet log
+2026-12-31 13:20:15 log quiet, restarting didi service
+2026-12-31 13:20:16 stop pid 79084
+2026-12-31 13:20:16 stop pid 78344
+2026-12-31 13:20:29 restarted, port8100=False

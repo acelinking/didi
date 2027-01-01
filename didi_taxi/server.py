@@ -684,6 +684,186 @@ async def conversation_events(
     )
 
 
+# ------------------------------------------------------------ 技能进程协议
+# 语音网关只认这一组端点（见 contracts 包）：/turn /state /reset /speculate /events。
+# Dify 那套 /v1/chat-messages 留给终端调试，两套共用同一个会话池，
+# 所以网关换成新协议后行为完全不变，engine 一行没动。
+class TurnRequest(BaseModel):
+    text: str = ""
+    session_id: str = ""
+    device_id: str = ""
+    intent_fp: str = ""
+    inputs: dict[str, Any] = Field(default_factory=dict)
+
+
+class SkillError(Exception):
+    """按协议回三类错误：not_understood / business / unavailable。"""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+@app.exception_handler(SkillError)
+async def _skill_error(request: Request, exc: SkillError) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content={"code": exc.kind, "message": exc.message, "status": 400},
+    )
+
+
+# 网关会话 -> 滴滴会话。网关重启后凭 session_id 就能接上原来的流程，
+# 不再依赖客户端自己记住 conversation_id。
+_SESSION_CONVERSATIONS: dict[str, str] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _conversation_of_session(session_id: str, device_id: str) -> Conversation | None:
+    with _SESSIONS_LOCK:
+        conversation_id = _SESSION_CONVERSATIONS.get(session_id, "")
+    if not conversation_id:
+        return None
+    with _CONVERSATIONS_LOCK:
+        conversation = _CONVERSATIONS.get(conversation_id)
+    if conversation is None or conversation.user != (device_id or "device"):
+        return None
+    return conversation
+
+
+def _session_conversation(req: TurnRequest) -> Conversation:
+    """取（或新建）这个网关会话对应的滴滴会话。"""
+
+    _purge_expired()
+    conversation = _conversation_of_session(req.session_id, req.device_id)
+    if conversation is None:
+        try:
+            conversation = _create_conversation(req.device_id or "device", req.inputs)
+        except LLMUnavailable as exc:
+            raise SkillError("unavailable", str(exc)) from exc
+        with _CONVERSATIONS_LOCK:
+            _CONVERSATIONS[conversation.id] = conversation
+    with _SESSIONS_LOCK:
+        _SESSION_CONVERSATIONS[req.session_id] = conversation.id
+    return conversation
+
+
+def _skill_error(exc: Exception) -> SkillError:
+    message = str(exc) or "服务出错了"
+    if "未能识别" in message:
+        return SkillError("not_understood", message)
+    return SkillError("business", message)
+
+
+@app.post("/turn")
+def turn(req: TurnRequest, authorization: str | None = Header(default=None)):
+    """推进一轮对话：返回可播文本、最新状态和会话标识。"""
+
+    _authorize(authorization)
+    if not (req.session_id or "").strip():
+        raise HTTPException(status_code=400, detail="session_id 不能为空")
+    conversation = _session_conversation(req)
+    inputs = dict(req.inputs or {})
+    if req.intent_fp:
+        inputs["intent_fingerprint"] = req.intent_fp
+    try:
+        answer, didi = _process_turn(conversation, req.text, inputs)
+    except HTTPException:
+        raise
+    except SkillError:
+        raise
+    except (
+        FlowError,
+        UserInputError,
+        LLMError,
+        LLMUnavailable,
+        MCPError,
+        DidiServiceError,
+        LocationError,
+    ) as exc:
+        raise _skill_error(exc) from exc
+    except Exception as exc:  # 未预期错误：让网关播兜底，别把堆栈念出去
+        raise SkillError("unavailable", f"服务端错误：{exc}") from exc
+    return {
+        "speech": answer,
+        "state": didi,
+        "conversation_id": conversation.id,
+    }
+
+
+@app.get("/state")
+def skill_state(
+    session_id: str = Query(default=""),
+    device_id: str = Query(default=""),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """只读状态快照；网关重启后用它恢复流程判断。"""
+
+    _authorize(authorization)
+    conversation = _conversation_of_session(session_id, device_id)
+    if conversation is None:
+        return {}
+    if conversation.flow is not None:
+        stage = "awaiting_input"
+    elif _order_active(conversation.order_id, conversation.status):
+        stage = "ordered"
+    else:
+        stage = "completed"
+    return {
+        "stage": stage,
+        "awaiting_input": conversation.flow is not None,
+        "order_id": conversation.order_id or "",
+        "status": conversation.status or "",
+    }
+
+
+@app.post("/reset")
+def skill_reset(req: TurnRequest, authorization: str | None = Header(default=None)):
+    """丢掉这个网关会话的流程（用户换话题或连续没听懂）。"""
+
+    _authorize(authorization)
+    with _SESSIONS_LOCK:
+        conversation_id = _SESSION_CONVERSATIONS.pop(req.session_id, "")
+    if conversation_id:
+        with _CONVERSATIONS_LOCK:
+            conversation = _CONVERSATIONS.pop(conversation_id, None)
+        if conversation is not None:
+            conversation.close()
+    return {}
+
+
+@app.post("/speculate")
+def skill_speculate(
+    req: TurnRequest, authorization: str | None = Header(default=None)
+):
+    """只解析意图、不执行动作（终稿前预解析用）。"""
+
+    _authorize(authorization)
+    conversation = _conversation_of_session(req.session_id, req.device_id)
+    if conversation is None:
+        # 首轮还没有会话：预解析会白建一个，还会丢掉订单上下文
+        return {}
+    try:
+        info = _speculative_parse(conversation, req.text)
+    except (FlowError, UserInputError, LLMError, LLMUnavailable) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"intent_fp": info.get("intent_fp", ""), "action": info.get("action", "")}
+
+
+@app.get("/events")
+async def skill_events(
+    conversation_id: str = Query(default=""),
+    device_id: str = Query(default=""),
+    since: int = Query(default=0),
+    authorization: str | None = Header(default=None),
+):
+    """订单事件流，和 /v1/conversations/{id}/events 同一条实现。"""
+
+    return await conversation_events(
+        conversation_id, device_id or "terminal", since, authorization
+    )
+
+
 if __name__ == "__main__":
     import uvicorn
 

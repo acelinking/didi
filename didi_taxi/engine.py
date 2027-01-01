@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from .llm import LLMClient, LLMError
 from .location import Located, resolve_location
 from .mcp_client import MCPError
 from .models import Action, Estimate, Intent, OrderResult, Place, ProductOption
+from taxi_rules.place_match import extract_landmark, score_place, search_variants
 from taxi_rules import places as building
 
 _TERMINAL_STATUS = ("已完成", "已取消", "已结束", "行程结束", "订单完成", "已支付", "已到达")
@@ -152,6 +154,10 @@ class Engine:
         self._monitor_order_id: str | None = None
         # 起点候选阶段用户直接报的目的地说法：还没做候选确认，等起点定了再用
         self._pending_destination: str | None = None
+        # 地名消歧时模型给出的追问话术，用来替换默认的"是不是 X？"
+        self._last_place_ask: str = ""
+        # 用户对地名的补充约束（"就是在东沙湖邻里中心里面的"），后面重排候选时加权
+        self._place_constraint: str = ""
         # 选车型阶段用户纠正了起终点时，重估后的报价放这里，交回主流程继续
         self._estimate_override: Estimate | None = None
         # 车型阶段用户要求整轮重来时置位，用来结束车型选择
@@ -165,7 +171,14 @@ class Engine:
     def intent_context(self) -> dict:
         """把当前订单和本次会话记录交给 LLM，避免失忆或误判成重新叫车。"""
 
-        context: dict = {"conversation": self.conversation()}
+        # 只喂最近 10 条、每条 300 字：实测把整段会话（3500~4000 字）塞进意图
+        # 解析，单轮要多花 1.8~4.05 秒，而这些长回复对"这句是叫车/查单/取消"
+        # 的判定几乎没有帮助，报价明细里的长文案尤其没用。
+        recent = [
+            {"role": item["role"], "content": item["content"][:300]}
+            for item in self.conversation()[-10:]
+        ]
+        context: dict = {"conversation": recent}
         if self.state.last_order_id:
             order: dict = {"order_id": self.state.last_order_id}
             if self.state.last_order_status:
@@ -833,6 +846,23 @@ class Engine:
             request_city = search_city or "全国"
             try:
                 places = self._search_with_retry(keywords, request_city, near)
+                if not places:
+                    # 用户口述的地名和地图 POI 很少逐字一致（"橘子酒店问津路店"、
+                    # "白塘景苑127的山庄"）。一次搜不到就按"归一化 → 地名主干 →
+                    # 分店路名"逐级改写重搜，别直接判"没找到"再让用户重说。
+                    for variant in search_variants(keywords):
+                        try:
+                            found = self._search_with_retry(variant, request_city, near)
+                        except (MCPError, DidiServiceError):
+                            found = []
+                        if found:
+                            print(
+                                f"[MAP] 改写重搜「{keywords}」->「{variant}」",
+                                file=sys.stderr,
+                            )
+                            keywords = variant
+                            places = found
+                            break
             except (MCPError, DidiServiceError) as exc:
                 if not _is_city_error(exc):
                     if _is_rate_limited(exc):
@@ -935,9 +965,46 @@ class Engine:
                         if kind != "place":
                             self._emit_unresolved_place(label)
                             return None, None
+                    landmark = extract_landmark(answer)
+                    if landmark:
+                        # "就是在东沙湖邻里中心里面的"：把地标记下来，重排候选时加权
+                        self._place_constraint = landmark
                     keywords = _clean_place_reply(answer) or answer
                     continue
-                if not any(_name_matches(match_key, place.name) for place in candidates):
+                matched = any(
+                    _name_matches(match_key, place.name) for place in candidates
+                )
+                if not matched:
+                    constraint = self._place_constraint
+                    scored: list[float] = []
+                    for place in candidates:
+                        value = score_place(match_key, place.name, place.address or "")
+                        if constraint and constraint in (
+                            (place.name or "") + (place.address or "")
+                        ):
+                            # 用户补充的地标（"在东沙湖邻里中心里面的"）命中候选的
+                            # 名称或地址时直接加权：这比字面相似度可信得多
+                            value = min(1.0, value + 0.35)
+                        scored.append(value)
+                    best = max(range(len(scored)), key=lambda i: scored[i])
+                    if scored[best] >= 0.78:
+                        # 同音字/楼栋写法对得上（"橘子酒店"/"桔子酒店"、"127的山庄"/
+                        # "1273幢"），直接认，不用再问一句
+                        preset = candidates[best]
+                        print(
+                            f"[MAP] 模糊命中「{keywords}」≈「{preset.name}」"
+                            f"（{scored[best]:.2f}）",
+                            file=sys.stderr,
+                        )
+                        matched = True
+                    elif scored[best] >= 0.45:
+                        # 中间地带（分店名对不齐、地址相近）：让模型在候选里裁决，
+                        # 它要说没把握就返回 None，退回原来的追问
+                        preset = self._disambiguate_place(
+                            keywords, candidates, scored, label
+                        )
+                        matched = preset is not None
+                if not matched:
                     verify_rounds += 1
                     if verify_rounds > CHOICE_ATTEMPTS:
                         self._emit_unresolved_place(label)
@@ -967,10 +1034,14 @@ class Engine:
                             f"没有找到{label}「{keywords}」，最接近的是{suggestion.name}，"
                             "请用更完整的名称指定。"
                         )
-                    # 追问只念清洗后的地名，别把用户整句原话复读一遍
-                    self.emit(
-                        f"没找到{_short_place_text(keywords)}，是不是{suggestion.name}？"
-                    )
+                    # 追问只念清洗后的地名，别把用户整句原话复读一遍；
+                    # 模型给了更具体的追问就优先用它的
+                    if self._last_place_ask:
+                        self.emit(self._last_place_ask)
+                    else:
+                        self.emit(
+                            f"没找到{_short_place_text(keywords)}，是不是{suggestion.name}？"
+                        )
                     answer = yield from self._ask(
                         "是的话就说可以，不是的话再说一下名称："
                     )
@@ -986,6 +1057,11 @@ class Engine:
                         if kind == "other":
                             self.emit("没听清，麻烦说一下具体的路名或者小区名。")
                             continue
+                        landmark = extract_landmark(answer)
+                        if landmark:
+                            # 用户用"在里面/旁边"补充位置时，把它记成约束重排候选，
+                            # 之前这句解释是被直接丢掉、继续用旧候选的
+                            self._place_constraint = landmark
                         keywords = _clean_place_reply(answer) or keywords
                         continue
                 if preset is not None:
@@ -1131,6 +1207,61 @@ class Engine:
                 return kind
             return "other"
         return "other"
+
+    def _disambiguate_place(
+        self,
+        keywords: str,
+        candidates: list[Place],
+        scored: list[float],
+        label: str,
+    ) -> Place | None:
+        """模糊区的地名消歧：让模型在候选里挑一个，挑不了就给出追问话术。
+
+        规则分数算不准的典型场景：用户说"橘子酒店问津路店"，地图返回
+        "桔子酒店(山塘街店)"和"桔子酒店(东沙湖邻里中心店)"，字面上分不出是哪家。
+        只在 0.45~0.78 之间才走到这里，常规路径不花这次 LLM 时间。
+        """
+
+        self._last_place_ask = ""
+        payload = [
+            {
+                "序号": index + 1,
+                "名称": place.name,
+                "地址": place.address or "",
+                "城市": place.city or "",
+            }
+            for index, place in enumerate(candidates)
+        ]
+        known: list[str] = []
+        if self.state.origin is not None:
+            known.append(f"起点已定：{self.state.origin.name}")
+        if self.state.destination is not None:
+            known.append(f"终点已定：{self.state.destination.name}")
+        if self._place_constraint:
+            known.append(f"用户补充的位置线索：{self._place_constraint}")
+        try:
+            choice = self.llm.choose_place(
+                keywords,
+                payload,
+                constraints="；".join(known),
+                last_question=f"请说出{label}的名称",
+            )
+        except LLMError:
+            return None
+        pick = choice.get("pick")
+        if isinstance(pick, int) and 1 <= pick <= len(candidates):
+            place = candidates[pick - 1]
+            print(
+                f"[MAP] 模型消歧「{keywords}」-> 「{place.name}」"
+                f"（规则分 {scored[pick - 1]:.2f}）",
+                file=sys.stderr,
+            )
+            return place
+        ask = (choice.get("ask") or "").strip()
+        if ask:
+            print(f"[MAP] 模型消歧「{keywords}」需要追问：{ask}", file=sys.stderr)
+            self._last_place_ask = ask
+        return None
 
     def _choose_place(
         self,

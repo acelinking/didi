@@ -8,6 +8,8 @@ from typing import Any
 
 from openai import OpenAI
 
+from taxi_rules import place_match
+
 from .config import Settings
 from .models import Place, ProductOption
 
@@ -118,6 +120,7 @@ _PLACE_PICK_SYSTEM_PROMPT = """你在帮用户确认打车地点。places 是程
 - 不要猜测用户没说过的地点。
 
 只输出 JSON：{"index":整数或null,"message":字符串或null}。"""
+
 
 _PLACE_ANSWER_SYSTEM_PROMPT = """你在帮用户叫车。程序刚问了一个地点（上车点或目的地，或者让用户从候选里选一个），
 reply 是用户这一句回答。请判断它属于哪一类：
@@ -332,6 +335,28 @@ class LLMClient:
             return "other"
         kind = _text(data.get("kind")).lower()
         return kind if kind in ("place", "abort", "other") else "other"
+
+    def choose_place(
+        self,
+        utterance: str,
+        candidates: list[dict[str, Any]],
+        constraints: str = "",
+        last_question: str = "",
+    ) -> dict[str, Any]:
+        """规则打不出高置信度时，让模型在候选里做一次消歧。
+
+        提示词和解析都在 shared/taxi_rules/place_match，跑腿/快递共用同一份，
+        这里只注入本进程的模型调用。返回 {"pick": 序号(1 起) 或 None, "ask": 追问话术}。
+        """
+
+        pick, ask = place_match.choose_place(
+            utterance,
+            candidates,
+            lambda system, user: self._call_json(system, user, max_tokens=200),
+            constraints=constraints,
+            last_question=last_question,
+        )
+        return {"pick": pick, "ask": ask}
 
     def interpret_order_update(
         self,

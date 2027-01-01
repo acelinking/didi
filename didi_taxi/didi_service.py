@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 from typing import Any
 
 from .mcp_client import MCPClient
@@ -222,6 +223,13 @@ def extract_status(text: str) -> str | None:
 class DidiService:
     """滴滴 MCP 工具的薄封装：负责参数拼装与结果解析。"""
 
+    # 地点搜索缓存：实测一轮对话里同一批词会被反复搜（"虹桥火车站"两种写法各搜
+    # 两圈、加上"落客平台/进站口"共 9 次），单轮因此要 8.15 秒。地名不会几秒内
+    # 改变，5 分钟内的同参查询直接命中缓存。
+    _SEARCH_CACHE_TTL = 300.0
+    _SEARCH_CACHE_MAX = 200
+    _search_cache: dict[tuple[str, str, str], tuple[float, list[dict[str, Any]]]] = {}
+
     def __init__(
         self,
         client: MCPClient,
@@ -232,14 +240,43 @@ class DidiService:
         self.tencent = tencent
         self.provider = (provider or "didi").strip().lower()
 
+    def _cache_get(self, key: tuple[str, str, str]) -> list[dict[str, Any]] | None:
+        hit = self._search_cache.get(key)
+        if hit is None:
+            return None
+        stamp, items = hit
+        if time.monotonic() - stamp > self._SEARCH_CACHE_TTL:
+            self._search_cache.pop(key, None)
+            return None
+        return items
+
+    def _cache_put(self, key: tuple[str, str, str], items: list[dict[str, Any]]) -> None:
+        if len(self._search_cache) >= self._SEARCH_CACHE_MAX:
+            self._search_cache.clear()
+        self._search_cache[key] = (time.monotonic(), items)
+
     def search_place(self, keywords: str, city: str | None, near: str | None = None) -> list[Place]:
         if (
             self.provider in ("tencent", "auto")
             and self.tencent is not None
             and self.tencent.available
         ):
+            cache_key = (keywords.strip(), (city or "").strip(), (near or "").strip())
+            cached = self._cache_get(cache_key)
+            if cached is not None:
+                places = parse_places(
+                    json.dumps({"data": cached}, ensure_ascii=False),
+                    keyword=keywords,
+                    city=city,
+                )
+                print(
+                    f"[MAP] 腾讯搜索「{keywords}」命中缓存 {len(places)} 条",
+                    file=sys.stderr,
+                )
+                return places
             try:
                 items = self.tencent.search(keywords, city, near)
+                self._cache_put(cache_key, items)
                 places = parse_places(
                     json.dumps({"data": items}, ensure_ascii=False),
                     keyword=keywords,
