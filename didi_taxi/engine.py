@@ -974,36 +974,41 @@ class Engine:
                 matched = any(
                     _name_matches(match_key, place.name) for place in candidates
                 )
-                if not matched:
-                    constraint = self._place_constraint
-                    scored: list[float] = []
-                    for place in candidates:
-                        value = score_place(match_key, place.name, place.address or "")
-                        if constraint and constraint in (
-                            (place.name or "") + (place.address or "")
-                        ):
-                            # 用户补充的地标（"在东沙湖邻里中心里面的"）命中候选的
-                            # 名称或地址时直接加权：这比字面相似度可信得多
-                            value = min(1.0, value + 0.35)
-                        scored.append(value)
-                    best = max(range(len(scored)), key=lambda i: scored[i])
-                    if scored[best] >= 0.78:
-                        # 同音字/楼栋写法对得上（"橘子酒店"/"桔子酒店"、"127的山庄"/
-                        # "1273幢"），直接认，不用再问一句
-                        preset = candidates[best]
-                        print(
-                            f"[MAP] 模糊命中「{keywords}」≈「{preset.name}」"
-                            f"（{scored[best]:.2f}）",
-                            file=sys.stderr,
-                        )
-                        matched = True
-                    elif scored[best] >= 0.45:
-                        # 中间地带（分店名对不齐、地址相近）：让模型在候选里裁决，
-                        # 它要说没把握就返回 None，退回原来的追问
-                        preset = self._disambiguate_place(
-                            keywords, candidates, scored, label
-                        )
-                        matched = preset is not None
+                # 不论字面是否"过了线"都算一遍贴合度：用户说"白塘景苑东区东门"、
+                # 候选叫"白塘景苑东区-东门"时 _name_matches 会认成"对上"，然后只把
+                # 候选念一遍让用户报序号，白白多问一句。分数够高且明显领先就直接定。
+                constraint = self._place_constraint
+                scored: list[float] = []
+                for place in candidates:
+                    value = score_place(match_key, place.name, place.address or "")
+                    if constraint and constraint in (
+                        (place.name or "") + (place.address or "")
+                    ):
+                        # 用户补充的地标（"在东沙湖邻里中心里面的"）命中候选的
+                        # 名称或地址时直接加权：这比字面相似度可信得多
+                        value = min(1.0, value + 0.35)
+                    scored.append(value)
+                best = max(range(len(scored)), key=lambda i: scored[i])
+                second = sorted(scored)[-2] if len(scored) > 1 else 0.0
+                if scored[best] >= 0.78 and (
+                    len(candidates) == 1 or scored[best] - second >= 0.12
+                ):
+                    # 同音字/楼栋写法对得上（"橘子酒店"/"桔子酒店"、"127的山庄"/
+                    # "1273幢"），或者归一化后完全一致，直接认，不用再问一句
+                    preset = candidates[best]
+                    print(
+                        f"[MAP] 模糊命中「{keywords}」≈「{preset.name}」"
+                        f"（{scored[best]:.2f}）",
+                        file=sys.stderr,
+                    )
+                    matched = True
+                elif not matched and scored[best] >= 0.45:
+                    # 中间地带（分店名对不齐、地址相近）：让模型在候选里裁决，
+                    # 它要说没把握就返回 None，退回原来的追问
+                    preset = self._disambiguate_place(
+                        keywords, candidates, scored, label
+                    )
+                    matched = preset is not None
                 if not matched:
                     verify_rounds += 1
                     if verify_rounds > CHOICE_ATTEMPTS:
@@ -1012,11 +1017,17 @@ class Engine:
                     suggestion = _order_candidates(keywords, candidates, label)[0]
                     if _name_score(match_key, suggestion.name) < 0.5:
                         # 候选全是"沾边"的点（"是不是满是福德HomeBar(打浦桥店)"就是这么来的）：
-                        # 名字根本对不上时不要拿一个不相干的地点去问，直接让用户重说
-                        self.emit(
-                            f"没找到{_short_place_text(keywords)}，"
-                            "您再说一次具体名称，或者换个附近的地标？"
-                        )
+                        # 名字根本对不上时不要拿一个不相干的地点去问。
+                        # 模型已经给出更具体的追问（"只找到白塘景苑东区-东门…您指的是哪一个"）时
+                        # 优先用它，别丢回生硬的"没找到"。
+                        if self._last_place_ask:
+                            self.emit(self._last_place_ask)
+                            self._last_place_ask = ""
+                        else:
+                            self.emit(
+                                f"没找到{_short_place_text(keywords)}，"
+                                "您再说一次具体名称，或者换个附近的地标？"
+                            )
                         answer = yield from self._ask(f"请再说一次{label}的名称：")
                         if answer is None:
                             return None, None
@@ -1038,6 +1049,7 @@ class Engine:
                     # 模型给了更具体的追问就优先用它的
                     if self._last_place_ask:
                         self.emit(self._last_place_ask)
+                        self._last_place_ask = ""
                     else:
                         self.emit(
                             f"没找到{_short_place_text(keywords)}，是不是{suggestion.name}？"
